@@ -7,13 +7,30 @@
 import { createTransportSession, type BrowserSession } from "../../../engine/src/cdp/connection.ts";
 import { createEngineContext, createEngineEnv, installEngineExports } from "./env.ts";
 import { messagePortTransport } from "./message-port-transport.ts";
+import { createProxyOutbound, installUnguardedRequest } from "../proxy/client.ts";
 
-export function startEngineHost(port: MessagePort): BrowserSession {
-  const env = createEngineEnv();
+export interface EngineHostOptions {
+  /** Base URL of the fetch proxy. Unset, the engine's egress is the worker's own `fetch`. */
+  proxyUrl?: string;
+  /** Lets page-chosen requests reach loopback and private addresses; for local fixtures. */
+  allowPrivateNetwork?: boolean;
+}
+
+export function startEngineHost(
+  port: MessagePort,
+  options: EngineHostOptions = {},
+): BrowserSession {
+  const env = createEngineEnv({ allowPrivateNetwork: options.allowPrivateNetwork });
   const ctx = createEngineContext();
   installEngineExports(ctx, env);
+  const { proxyUrl } = options;
+  // `host.egress` runs after the engine's own policy (cookies, CORS, Fetch Metadata, private
+  // network) and replaces only the final `fetch`; it is also the transport for preflights,
+  // redirect hops, prefetch, fonts and images. The patched Request keeps forbidden headers.
+  if (proxyUrl) installUnguardedRequest();
   const { session } = createTransportSession(messagePortTransport(port), env, ctx, {
     url: "https://kitesurf.invalid/devtools/browser",
+    ...(proxyUrl ? { host: { egress: () => createProxyOutbound({ proxyUrl }) } } : {}),
   });
   return session;
 }

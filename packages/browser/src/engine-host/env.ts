@@ -24,12 +24,25 @@ function fontAssets(): Fetcher {
   return cast<Fetcher>(assets);
 }
 
-export function createEngineEnv(): Env {
+export interface EngineEnvOptions {
+  /**
+   * Sets KITESURF_ALLOW_PRIVATE_NETWORK=1, which turns off the engine's loopback and private
+   * address check for page-chosen requests. For tests that must reach a local fixture origin.
+   */
+  allowPrivateNetwork?: boolean;
+}
+
+export function createEngineEnv(options: EngineEnvOptions = {}): Env {
   // The loader ignores compatibilityFlags and a browser worker allows eval, so the page's
   // native-eval paths run on V8 either way; the variable keeps engine decisions consistent.
   return baseEnv(
     { LOADER: cast<WorkerLoader>(new BrowserWorkerLoader()), FONT_ASSETS: fontAssets() },
-    { KITESURF_ENV: "browser", KITESURF_VERSION: "m1", KITESURF_NATIVE_EVAL: "1" },
+    {
+      KITESURF_ENV: "browser",
+      KITESURF_VERSION: "m1",
+      KITESURF_NATIVE_EVAL: "1",
+      KITESURF_ALLOW_PRIVATE_NETWORK: options.allowPrivateNetwork ? "1" : "",
+    },
   );
 }
 
