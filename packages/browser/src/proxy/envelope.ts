@@ -5,7 +5,7 @@
 // The fetch-proxy wire format. Request: `POST <proxy>/__ks_proxy`, target in `x-ks-url` and
 // `x-ks-method`, headers as a JSON [name, value] array in `x-ks-headers`, raw body. Response:
 // 200 with `x-ks-status`, `x-ks-status-text`, upstream pairs in `x-ks-headers` (each set-cookie
-// its own pair) and the raw body; a proxy failure has `x-ks-error` instead.
+// its own pair) and the raw body; a failure has `x-ks-error`. A 101 (WebSocket) cannot pass.
 
 export const PROXY_PATH = "/__ks_proxy";
 export const H_URL = "x-ks-url";
@@ -140,20 +140,27 @@ export function upstreamRequestHeaders(pairs: readonly HeaderPair[]): Headers {
     if (DROPPED_UPSTREAM_REQUEST.has(name.toLowerCase())) continue;
     headers.append(name, value);
   }
+  // A range is a byte offset into the identity representation; a compressed answer would
+  // not line up with it.
+  if (headers.has("range")) headers.set("accept-encoding", "identity");
   return headers;
 }
 
-// fetch has already decoded the body, so the encoding and length no longer describe it.
+// fetch has already decoded the body, so the encoding no longer describes it, and the length
+// describes it only when there was no encoding to undo.
 const DROPPED_UPSTREAM_RESPONSE = new Set([
   "content-encoding",
-  "content-length",
   "transfer-encoding",
   "connection",
   "keep-alive",
 ]);
 
 export function envelopeResponseHeaders(upstream: Headers): HeaderPair[] {
-  return headerPairs(upstream).filter(([name]) => !DROPPED_UPSTREAM_RESPONSE.has(name));
+  const encoding = upstream.get("content-encoding")?.trim().toLowerCase();
+  const decoded = encoding !== undefined && encoding !== "" && encoding !== "identity";
+  return headerPairs(upstream).filter(
+    ([name]) => !DROPPED_UPSTREAM_RESPONSE.has(name) && !(decoded && name === "content-length"),
+  );
 }
 
 /** The envelope response for an upstream response; `body` replaces its body stream. */
@@ -187,10 +194,16 @@ export function unwrapResponse(response: Response): UnwrappedResponse {
     void response.body?.cancel().catch(() => {});
     throw new TypeError(`kitesurf proxy: ${reason}`);
   }
-  return {
-    status,
-    statusText: decodeURIComponent(response.headers.get(H_STATUS_TEXT) ?? ""),
-    headers: decodePairs(response.headers.get(H_HEADERS)),
-    body: response.body,
-  };
+  try {
+    return {
+      status,
+      statusText: decodeURIComponent(response.headers.get(H_STATUS_TEXT) ?? ""),
+      headers: decodePairs(response.headers.get(H_HEADERS)),
+      body: response.body,
+    };
+  } catch (error) {
+    // A malformed envelope still holds a connection to the proxy until its body is dropped.
+    void response.body?.cancel().catch(() => {});
+    throw error;
+  }
 }
