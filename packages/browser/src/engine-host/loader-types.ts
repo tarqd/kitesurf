@@ -3,10 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // @ks-declaration-twin for the module `browser-worker-loader`, the real src/loader/index.ts.
-// The Workers-typed engine program (tsconfig `paths`) sees the loader through this file, and the
-// esbuild pass aliases the same specifier to the real module. The code shape mirrors
-// BrowserWorkerCode in src/loader/protocol.ts and the return mirrors BrowserLoadedWorker;
-// tests/loader-types.typecheck.ts asserts the two stay assignable in the DOM-typed program.
+// The Workers-typed engine program (tsconfig `paths`) sees the loader through this file; esbuild
+// aliases the specifier to the real module. The shapes mirror BrowserWorkerCode and
+// BrowserLoadedWorker; tests/loader-types.typecheck.ts keeps them assignable.
 
 type TwinModuleSource =
   | string

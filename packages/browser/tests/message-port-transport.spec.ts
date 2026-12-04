@@ -98,7 +98,7 @@ test.describe("messagePortTransport", () => {
   test("the port close event ends the session", async ({ page }) => {
     const result = await page.evaluate(async () => {
       const make = Reflect.get(window, "transportModule").messagePortTransport;
-      const { port1, port2 } = new MessageChannel();
+      const { port1 } = new MessageChannel();
       const transport = make(port1);
       const closes: Array<{ code: number; wasClean: boolean }> = [];
       transport.onMessage(() => {});
