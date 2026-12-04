@@ -6,13 +6,15 @@
 // in for the real fetch.
 
 import { expect, test } from "@playwright/test";
-import { createProxyOutbound } from "../src/proxy/client.ts";
+import { UnguardedRequest, UnguardedResponse, createProxyOutbound } from "../src/proxy/client.ts";
 import { handleProxyRequest, type ProxyOptions } from "../src/proxy/handler.ts";
 import {
   H_ERROR,
   PROXY_PATH,
   decodePairs,
   encodePairs,
+  envelopeResponseHeaders,
+  upstreamRequestHeaders,
   unwrapResponse,
   wrapRequest,
 } from "../src/proxy/envelope.ts";
@@ -183,5 +185,307 @@ test.describe("fetch proxy envelope", () => {
     const cancelled = await through(upstream)(wrapped.url, wrapped.init);
     await unwrapResponse(cancelled).body!.cancel();
     expect(signals.map((s) => s.aborted)).toEqual([true, true]);
+  });
+});
+
+const ORIGIN = "https://app.example";
+const POST = { method: "POST", body: "x" };
+
+/** A wrapped request carrying the headers a browser would add. */
+async function gated(
+  extra: Record<string, string>,
+  target = "https://target.example/",
+  init?: RequestInit,
+) {
+  const wrapped = await wrapRequest(BASE, new Request(target, init));
+  const headers = new Headers(wrapped.init.headers as Headers);
+  for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+  return { url: wrapped.url, init: { ...wrapped.init, headers } };
+}
+
+test.describe("fetch proxy gating", () => {
+  const ok: Upstream = async () => new Response("ok");
+
+  test("a request needs an allowed Origin and the bearer token", async () => {
+    const options: ProxyOptions = { allowOrigin: [ORIGIN], token: "s3cret", allowPrivate: false };
+    const good = await gated({ origin: ORIGIN, authorization: "Bearer s3cret" });
+    const reply = await through(ok, options)(good.url, good.init);
+    expect(unwrapResponse(reply).status).toBe(200);
+    expect(reply.headers.get("access-control-allow-origin")).toBe(ORIGIN);
+    const cases: [Record<string, string>, number][] = [
+      [{ authorization: "Bearer s3cret" }, 403],
+      [{ origin: "https://evil.example", authorization: "Bearer s3cret" }, 403],
+      [{ origin: ORIGIN }, 401],
+      [{ origin: ORIGIN, authorization: "Bearer wrong" }, 401],
+      [{ origin: ORIGIN, authorization: "s3cret" }, 401],
+    ];
+    for (const [headers, status] of cases) {
+      const bad = await gated(headers);
+      const refused = await through(ok, options)(bad.url, bad.init);
+      expect(refused.status, JSON.stringify(headers)).toBe(status);
+      expect(refused.headers.has("access-control-allow-origin") && status === 403).toBe(false);
+    }
+  });
+
+  test("the preflight needs the origin and allows the authorization header", async () => {
+    const options: ProxyOptions = { allowOrigin: [ORIGIN], token: "s3cret" };
+    const preflight = (origin?: string) =>
+      handleProxyRequest(
+        new Request(BASE + PROXY_PATH, { method: "OPTIONS", headers: origin ? { origin } : {} }),
+        options,
+      );
+    const reply = await preflight(ORIGIN);
+    expect(reply.status).toBe(204);
+    expect(reply.headers.get("access-control-allow-headers")).toContain("authorization");
+    expect((await preflight("https://evil.example")).status).toBe(403);
+    expect((await preflight()).status).toBe(403);
+  });
+
+  test("the client sends its token", async () => {
+    let seen: Headers | undefined;
+    const outbound = createProxyOutbound({
+      proxyUrl: BASE,
+      token: "s3cret",
+      fetch: async (_url, init) => {
+        seen = init.headers as Headers;
+        return through(ok)(_url, init);
+      },
+    });
+    await outbound.fetch(new Request("https://target.example/"));
+    expect(seen?.get("authorization")).toBe("Bearer s3cret");
+  });
+
+  test("only the listed methods are proxied", async () => {
+    let called = false;
+    const upstream: Upstream = async () => {
+      called = true;
+      return new Response("ok");
+    };
+    for (const method of ["TRACE", "CONNECT", "PROPFIND"]) {
+      const wrapped = await wrapRequest(BASE, new Request("https://target.example/"));
+      const headers = new Headers(wrapped.init.headers as Headers);
+      headers.set("x-ks-method", method);
+      const reply = await through(upstream)(wrapped.url, { ...wrapped.init, headers });
+      expect(reply.status, method).toBe(405);
+    }
+    expect(called).toBe(false);
+    for (const method of ["PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      const wrapped = await wrapRequest(
+        BASE,
+        new Request("https://target.example/", { method, body: method === "OPTIONS" ? null : "x" }),
+      );
+      expect(unwrapResponse(await through(upstream)(wrapped.url, wrapped.init)).status).toBe(200);
+    }
+  });
+
+  test("a target on the proxy's own host is refused", async () => {
+    const wrapped = await wrapRequest(BASE, new Request("https://proxy.example/__ks_proxy"));
+    const reply = await through(ok, { selfHost: "proxy.example" })(wrapped.url, wrapped.init);
+    expect(reply.status).toBe(403);
+    expect(reply.headers.get(H_ERROR)).toContain("itself");
+  });
+
+  test("the rate limit hook can refuse", async () => {
+    const wrapped = await wrapRequest(BASE, new Request("https://target.example/"));
+    const reply = await through(ok, { admit: async () => false })(wrapped.url, wrapped.init);
+    expect(reply.status).toBe(429);
+  });
+
+  test("upstream failure detail goes to the log, not to the client", async () => {
+    const warn = console.warn;
+    const logged: string[] = [];
+    console.warn = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      const wrapped = await wrapRequest(BASE, new Request("https://target.example/"));
+      const reply = await through(async () => {
+        throw new Error("connect ECONNREFUSED 10.0.0.5:80");
+      })(wrapped.url, wrapped.init);
+      expect(reply.status).toBe(502);
+      expect(reply.headers.get(H_ERROR)).not.toContain("10.0.0.5");
+      expect(logged.join("\n")).toContain("10.0.0.5");
+    } finally {
+      console.warn = warn;
+    }
+  });
+
+  test("a resolver sees a name without brackets and is skipped for IP literals", async () => {
+    const asked: string[] = [];
+    const resolve = async (host: string): Promise<string[]> => {
+      asked.push(host);
+      return host === "rebind.example" ? ["10.0.0.1"] : ["93.184.216.34"];
+    };
+    const run = async (target: string) => {
+      const wrapped = await wrapRequest(BASE, new Request(target));
+      return await through(ok, { allowPrivate: false, resolve })(wrapped.url, wrapped.init);
+    };
+    expect((await run("https://rebind.example/")).status).toBe(403);
+    expect((await run("https://fine.example/")).status).toBe(200);
+    expect((await run("https://[2606:4700:4700::1111]/")).status).toBe(200);
+    expect((await run("https://8.8.8.8/")).status).toBe(200);
+    expect((await run("https://[::1]/")).status).toBe(403);
+    expect(asked).toEqual(["rebind.example", "fine.example"]);
+  });
+});
+
+test.describe("fetch proxy request body", () => {
+  const ok: Upstream = async () => new Response("ok");
+
+  test("a declared oversize body is refused before it is read", async () => {
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled = true;
+          controller.enqueue(new Uint8Array(100));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const wrapped = await gated({ "content-length": "1000" }, undefined, POST);
+    const reply = await handleProxyRequest(
+      new Request(wrapped.url, { ...wrapped.init, body, duplex: "half" } as RequestInit),
+      { allowPrivate: true, fetch: ok, maxBodyBytes: 10 },
+    );
+    expect(reply.status).toBe(413);
+    expect(pulled).toBe(false);
+  });
+
+  test("an undeclared oversize body stops at the cap", async () => {
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunks++;
+        controller.enqueue(new Uint8Array(100));
+      },
+    });
+    const wrapped = await gated({}, undefined, POST);
+    const reply = await handleProxyRequest(
+      new Request(wrapped.url, { ...wrapped.init, body, duplex: "half" } as RequestInit),
+      { allowPrivate: true, fetch: ok, maxBodyBytes: 250 },
+    );
+    expect(reply.status).toBe(413);
+    expect(chunks).toBeLessThan(10);
+  });
+
+  test("a stalled request body ends at its deadline", async () => {
+    const body = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) });
+    const wrapped = await gated({}, undefined, POST);
+    const reply = await handleProxyRequest(
+      new Request(wrapped.url, { ...wrapped.init, body, duplex: "half" } as RequestInit),
+      { allowPrivate: true, fetch: ok, requestBodyTimeoutMs: 50 },
+    );
+    expect(reply.status).toBe(408);
+  });
+});
+
+test.describe("fetch proxy headers", () => {
+  test("content-length survives unless the upstream was encoded", () => {
+    const plain = new Headers({ "content-length": "5", "content-type": "text/plain" });
+    expect(envelopeResponseHeaders(plain).map(([n]) => n)).toContain("content-length");
+    const gzip = new Headers({ "content-length": "5", "content-encoding": "gzip" });
+    const names = envelopeResponseHeaders(gzip).map(([n]) => n);
+    expect(names).not.toContain("content-length");
+    expect(names).not.toContain("content-encoding");
+    const identity = new Headers({ "content-length": "5", "content-encoding": "identity" });
+    expect(envelopeResponseHeaders(identity).map(([n]) => n)).toContain("content-length");
+  });
+
+  test("a range request asks for the identity encoding", () => {
+    const ranged = upstreamRequestHeaders([
+      ["range", "bytes=0-9"],
+      ["accept-encoding", "gzip, br"],
+    ]);
+    expect(ranged.get("accept-encoding")).toBe("identity");
+    expect(upstreamRequestHeaders([["accept-encoding", "gzip"]]).has("accept-encoding")).toBe(
+      false,
+    );
+  });
+
+  test("a malformed envelope cancels the proxy response body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull: () => new Promise(() => {}),
+      cancel: () => void (cancelled = true),
+    });
+    const bad = new Response(body, {
+      headers: { "x-ks-status": "200", "x-ks-headers": "{not json" },
+    });
+    expect(() => unwrapResponse(bad)).toThrow();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toBe(true);
+  });
+});
+
+test.describe("unguarded request and response", () => {
+  test("automatic content types survive", async () => {
+    const form = new FormData();
+    form.set("a", "1");
+    const cases: [BodyInit, RegExp][] = [
+      ["text", /^text\/plain;charset=UTF-8$/],
+      [new URLSearchParams({ a: "1" }), /^application\/x-www-form-urlencoded/],
+      [form, /^multipart\/form-data; boundary=/],
+      [new Blob(["x"], { type: "image/png" }), /^image\/png$/],
+    ];
+    for (const [body, type] of cases) {
+      const request = new UnguardedRequest("https://target.example/", { method: "POST", body });
+      expect(request.headers.get("content-type")).toMatch(type);
+    }
+    const explicit = new UnguardedRequest("https://target.example/", {
+      method: "POST",
+      body: "x",
+      headers: { "content-type": "application/json", "x-a": "1" },
+    });
+    expect(explicit.headers.get("content-type")).toBe("application/json");
+    expect(explicit.headers.get("x-a")).toBe("1");
+  });
+
+  test("a stream body defaults to half duplex", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("streamed"));
+        controller.close();
+      },
+    });
+    const request = new UnguardedRequest("https://target.example/", { method: "POST", body });
+    expect(await request.text()).toBe("streamed");
+  });
+
+  test("clone keeps the referrer, referrer policy and headers", async () => {
+    const request = new UnguardedRequest("https://target.example/", {
+      method: "POST",
+      body: "x",
+      headers: { "x-a": "1" },
+      referrer: "",
+      referrerPolicy: "no-referrer",
+    });
+    request.headers.set("x-b", "2");
+    const copy = request.clone();
+    expect(copy).toBeInstanceOf(UnguardedRequest);
+    expect(copy.referrer).toBe(request.referrer);
+    expect(copy.referrerPolicy).toBe("no-referrer");
+    expect(copy.headers.get("x-b")).toBe("2");
+    expect(copy.clone().headers.get("x-b")).toBe("2");
+    expect(await copy.text()).toBe("x");
+  });
+
+  test("a response reports its URL and a blob follows the content type", async () => {
+    const response = new UnguardedResponse(
+      new Blob(["abc"]).stream(),
+      { status: 200 },
+      new Headers({ "content-type": "image/png", "set-cookie": "a=1" }),
+      "https://target.example/img",
+    );
+    expect(response.url).toBe("https://target.example/img");
+    expect(response.headers.get("set-cookie")).toBe("a=1");
+    const copy = response.clone();
+    expect(copy.url).toBe("https://target.example/img");
+    expect((await response.blob()).type).toBe("image/png");
+    const outbound = createProxyOutbound({
+      proxyUrl: BASE,
+      fetch: through(async () => new Response("x", { headers: { "content-type": "text/html" } })),
+    });
+    const viaProxy = await outbound.fetch(new Request("https://target.example/page"));
+    expect(viaProxy.url).toBe("https://target.example/page");
+    expect((await viaProxy.blob()).type).toBe("text/html");
   });
 });
