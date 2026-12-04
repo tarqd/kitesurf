@@ -2,7 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { readFileSync } from "node:fs";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
+
+const WASM_PATH = fileURLToPath(new URL("../../core/pkg/kitesurf_core_bg.wasm", import.meta.url));
 
 // Renders through the page's `ksRender` and reads RGBA back from the canvas it drew on.
 async function renderAndSample(page: Page, html: string, points: [number, number][]) {
@@ -37,17 +42,49 @@ test("a red box renders red, with white outside it", async ({ page }) => {
   expect(px[1]).toEqual([255, 255, 255, 255]);
 });
 
-test("text renders dark pixels inside the heading box", async ({ page }) => {
-  const dark = await page.evaluate(async () => {
-    await window.ksRender("<body style='margin:0'><h1 style='margin:0'>Hello</h1></body>", 300, 200);
+// Ink statistics for a text render: bounding-box width of non-white pixels, the count of
+// antialiased gray pixels, and a hash of the whole canvas.
+async function inkOf(page: Page, text: string) {
+  return page.evaluate(async (text) => {
+    await window.ksRender(
+      `<body style="margin:0;font:32px sans-serif"><div style="white-space:nowrap">${text}</div></body>`,
+      400,
+      60,
+    );
     const ctx = (document.getElementById("out") as HTMLCanvasElement).getContext("2d")!;
-    // An h1 is 2em (32px) tall with a ~37px line box; scan its top-left 120x40 area.
-    const { data } = ctx.getImageData(0, 0, 120, 40);
-    let n = 0;
-    for (let i = 0; i < data.length; i += 4) if (data[i] < 100 && data[i + 3] === 255) n++;
-    return n;
-  });
-  expect(dark).toBeGreaterThan(100);
+    const { data, width, height } = ctx.getImageData(0, 0, 400, 60);
+    let minX = width;
+    let maxX = -1;
+    let gray = 0;
+    let hash = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        const v = data[i];
+        hash = (Math.imul(hash, 31) + v) | 0;
+        if (v < 250) {
+          minX = Math.min(minX, x);
+          maxX = Math.max(maxX, x);
+        }
+        if (v > 40 && v < 215) gray++;
+      }
+    }
+    return { inkWidth: maxX < 0 ? 0 : maxX - minX + 1, gray, hash };
+  }, text);
+}
+
+test("text renders real glyphs, not missing-glyph boxes", async ({ page }) => {
+  // Tofu boxes have one width whatever the letter; real glyphs have 'i' far narrower than 'm'.
+  const narrow = await inkOf(page, "iiiiii");
+  const wide = await inkOf(page, "mmmmmm");
+  expect(narrow.inkWidth).toBeGreaterThan(0);
+  expect(narrow.inkWidth).toBeLessThan(wide.inkWidth * 0.6);
+  // Unassigned code points render as nothing or tofu; "Hello" must differ in shape from them.
+  const hello = await inkOf(page, "Hello");
+  const missing = await inkOf(page, "&#x378;&#x379;&#x37F;&#x380;&#x381;");
+  expect(hello.inkWidth).toBeGreaterThan(0);
+  expect(hello.hash).not.toBe(missing.hash);
+  expect(hello.gray).toBeGreaterThan(0);
 });
 
 test("flex children sit side by side", async ({ page }) => {
@@ -86,16 +123,19 @@ test("a second render on the same worker is independent of the first", async ({ 
   expect(second.px[1]).toEqual([255, 255, 255, 255]);
 });
 
-test("reports init timings and memory, and a forced panic leaves the module usable", async ({
+test("reports cold and warm timings and memory, and a forced panic leaves the module usable", async ({
   page,
 }, testInfo) => {
   const init = await page.evaluate(() => window.ksReady);
-  const simple = await page.evaluate(() => window.ksRender("<h1>Hello</h1>", 800, 600));
+  // No render has run yet (the page renders on load only with ?html=), so this one is cold.
+  const cold = await page.evaluate(() => window.ksRender("<h1>Hello</h1>", 800, 600));
+  const warm = await page.evaluate(() => window.ksRender("<h1>Hello</h1>", 800, 600));
   const big = Array.from(
     { length: 200 },
-    (_, i) => `<div style="padding:2px;border:1px solid #ccc"><b>Item ${i}</b> <span>lorem ipsum</span></div>`,
+    (_, i) =>
+      `<div style="padding:2px;border:1px solid #ccc"><b>Item ${i}</b> <span>lorem ipsum</span></div>`,
   ).join("");
-  const large = await page.evaluate((h) => window.ksRender(h, 800, 600), big);
+  const warmLarge = await page.evaluate((h) => window.ksRender(h, 800, 600), big);
   const stats = await page.evaluate(() => window.ksStats());
   const panic = await page.evaluate(() => window.ksPanic());
   const after = await renderAndSample(
@@ -103,11 +143,29 @@ test("reports init timings and memory, and a forced panic leaves the module usab
     '<div style="background:rgb(255,0,0);width:100px;height:100px"></div>',
     [[50, 50]],
   ).catch((e) => ({ error: String(e) }));
-  const report = { init, simple, large, stats, panic, after };
+  const wasm = readFileSync(WASM_PATH);
+  const wasmSizes = {
+    raw: wasm.byteLength,
+    gzip: gzipSync(wasm, { level: 9 }).byteLength,
+    brotli: brotliCompressSync(wasm, {
+      params: {
+        [constants.BROTLI_PARAM_QUALITY]: 11,
+        [constants.BROTLI_PARAM_SIZE_HINT]: wasm.byteLength,
+      },
+    }).byteLength,
+  };
+  const report = { wasmSizes, init, cold, warm, warmLarge, stats, panic, after };
   console.log(JSON.stringify(report, null, 1));
-  await testInfo.attach("m0-report", { body: JSON.stringify(report, null, 2), contentType: "application/json" });
+  await testInfo.attach("m0-report", {
+    body: JSON.stringify(report, null, 2),
+    contentType: "application/json",
+  });
   expect(init.wasmBytes).toBeGreaterThan(1_000_000);
+  expect(wasmSizes.brotli).toBeLessThan(wasmSizes.gzip);
   expect(panic.threw).toBe(true);
+  expect(panic.message).toContain("[panic-probe]");
+  expect(panic.isPoisoned).toBe(false);
+  expect(panic.nodeCount).toBeGreaterThan(0);
   expect(panic.terminated).toBe(false);
   expect("px" in after && after.px[0]).toEqual([255, 0, 0, 255]);
 });

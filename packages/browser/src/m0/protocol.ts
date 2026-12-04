@@ -31,8 +31,13 @@ export interface FrameTimings {
 
 export interface MemoryStats {
   wasmMemoryBytes: number;
-  /** `performance.memory.usedJSHeapSize` in the worker, when Chromium exposes it. */
-  workerJsHeapUsedBytes: number | null;
+}
+
+/** An error crossing the worker boundary; the receiver rebuilds one `Error` from it. */
+export interface WireError {
+  name: string;
+  message: string;
+  stack?: string;
 }
 
 export type WorkerRequest =
@@ -42,7 +47,7 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { type: "ready"; timings: InitTimings; memory: MemoryStats }
-  | { type: "init-error"; error: string }
+  | { type: "init-error"; error: WireError }
   | {
       type: "frame";
       id: number;
@@ -52,9 +57,17 @@ export type WorkerResponse =
       timings: Omit<FrameTimings, "roundTripMs">;
       memory: MemoryStats;
     }
-  | { type: "panic-result"; id: number; threw: boolean; message: string; terminated: boolean }
+  | {
+      type: "panic-result";
+      id: number;
+      threw: boolean;
+      message: string;
+      isPoisoned: boolean;
+      nodeCount: number;
+      terminated: boolean;
+    }
   | { type: "stats"; id: number; memory: MemoryStats }
-  | { type: "error"; id: number; error: string };
+  | { type: "error"; id: number; error: WireError };
 
 export interface RenderResult {
   width: number;

@@ -4,7 +4,7 @@
 
 // M0 page: renders HTML from the textarea or `?html=` on a canvas through the core worker.
 
-import { CoreWorkerClient } from "../m0/client.ts";
+import { CoreWorkerClient, type PanicReport } from "../m0/client.ts";
 import type { InitTimings, MemoryStats, RenderResult } from "../m0/protocol.ts";
 
 interface KsRenderInfo extends RenderResult {
@@ -13,10 +13,8 @@ interface KsRenderInfo extends RenderResult {
 declare global {
   interface Window {
     ksRender: (html: string, w?: number, h?: number) => Promise<KsRenderInfo>;
-    ksPanic: () => Promise<{ threw: boolean; message: string; terminated: boolean }>;
-    ksStats: () => Promise<
-      MemoryStats & { mainJsHeapUsedBytes: number | null; agentMemoryBytes: number | null }
-    >;
+    ksPanic: () => Promise<PanicReport>;
+    ksStats: () => Promise<MemoryStats>;
     ksReady: Promise<InitTimings>;
   }
 }
@@ -43,27 +41,16 @@ window.ksRender = async (html, w = 400, h = 300) => {
   return { ...result, init: init as InitTimings };
 };
 window.ksPanic = () => client.panic();
-window.ksStats = async () => {
-  const perf = performance as Performance & { memory?: { usedJSHeapSize: number } };
-  // Needs cross-origin isolation; its total covers the page and its workers (JS heap + wasm).
-  const agent = (performance as Performance & {
-    measureUserAgentSpecificMemory?: () => Promise<{ bytes: number }>;
-  }).measureUserAgentSpecificMemory;
-  const agentMemoryBytes = await (agent ? agent.call(performance) : Promise.reject(new Error("n/a")))
-    .then((r) => r.bytes)
-    .catch(() => null);
-  return {
-    ...(await client.stats()),
-    mainJsHeapUsedBytes: perf.memory?.usedJSHeapSize ?? null,
-    agentMemoryBytes,
-  };
-};
+window.ksStats = () => client.stats();
 
 const run = async function (): Promise<void> {
   const info = await window.ksRender(textarea.value, 400, 300);
   status.textContent = `rendered ${info.width}x${info.height} core=${info.timings.coreMs.toFixed(0)}ms`;
 };
 byId("render").addEventListener("click", () => void run());
+// Render on load only when `?html=` asks for it; otherwise the first render is the caller's.
 const q = new URLSearchParams(location.search).get("html");
-if (q !== null) textarea.value = q;
-if (textarea.value) void run();
+if (q !== null) {
+  textarea.value = q;
+  void run();
+}
