@@ -85,6 +85,8 @@ export interface SpawnArgs {
   signal: AbortSignal;
   /** Reports an uncaught error (or a failed start) of the worker. */
   onError(text: string): void;
+  /** Hashes a module's source for the blob cache; a spawner that memoizes hashes supplies it. */
+  hashOf?(text: string): Promise<string | null>;
 }
 
 /** Starts a worker for BrowserWorkerLoader; resolves with the control port (see KsInitMessage). */

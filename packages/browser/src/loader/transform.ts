@@ -118,7 +118,7 @@ const hexOf = function (bytes: ArrayBuffer): string {
 };
 
 /** SHA-256 hex of `text`, or null where crypto.subtle is unavailable (then nothing is cached). */
-const hashText = async function (text: string): Promise<string | null> {
+export const hashText = async function (text: string): Promise<string | null> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) return null;
   return hexOf(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
@@ -396,6 +396,8 @@ const applyEdits = function (source: string, edits: Edit[]): string {
 export const prepareModules = async function (
   code: BrowserWorkerCode,
   shimUrl: string,
+  // A caller that has already hashed a text (the isolate host's intern table) supplies it.
+  hashOf: (text: string) => Promise<string | null> = hashText,
 ): Promise<PreparedModules> {
   await initLexer;
   const entries = new Map<string, Entry>();
@@ -423,7 +425,7 @@ export const prepareModules = async function (
     } else if (entry.kind === "data") {
       data[name] = entry.bytes;
     } else {
-      pending.push(hashText(payloadOf(entry)!).then((h) => void (entry.hash = h)));
+      pending.push(hashOf(payloadOf(entry)!).then((h) => void (entry.hash = h)));
     }
   }
   await Promise.all(pending);

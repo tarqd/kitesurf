@@ -15,6 +15,8 @@ const scope: DedicatedScope = Reflect.get(globalThis, "self");
 
 scope.addEventListener("message", (event) => {
   const [port, isolatePort] = event.ports;
-  if (port && isolatePort) startEngineHost(port, { isolatePort });
+  if (port && isolatePort) {
+    startEngineHost(port, { isolatePort, helloTimeoutMs: event.data?.helloTimeoutMs });
+  }
 });
 scope.postMessage({ type: "ready" });

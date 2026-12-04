@@ -24,10 +24,13 @@ export interface EngineHostOptions {
    * its CSP. Page `eval` then runs on boa, as on Workers, since the CSP forbids V8 eval.
    */
   isolatePort?: MessagePort;
+  /** How long the isolate host may take to boot before every spawn fails; default 10 s. */
+  helloTimeoutMs?: number;
 }
 
 // scripts' wasm banner (esbuild-options.mjs) keeps each compiled module in this global slot.
 const WASM_SLOT = "__ksCompiledWasm";
+const WASM_FETCH_TIMEOUT_MS = 60_000;
 
 /** Names the bundle's compiled wasm modules so the iframe can fetch and compile its own. */
 function bundleWasm() {
@@ -36,7 +39,13 @@ function bundleWasm() {
     keyOf: (module: WebAssembly.Module) =>
       Object.entries(slot()).find(([, known]) => known === module)?.[0],
     load: async (key: string) => {
-      const response = await fetch(new URL(key, import.meta.url));
+      // The iframe names what it needs; only a module this bundle compiled may be fetched.
+      if (!Object.hasOwn(slot(), key)) throw new Error(`unknown wasm module "${key}"`);
+      // A second download: the banner's compileStreaming consumed the first. Keeping those
+      // bytes would hold several MiB for the session, and the browser's cache usually serves this.
+      const response = await fetch(new URL(key, import.meta.url), {
+        signal: AbortSignal.timeout(WASM_FETCH_TIMEOUT_MS),
+      });
       if (!response.ok) throw new Error(`${key}: HTTP ${response.status}`);
       return await response.arrayBuffer();
     },
@@ -50,7 +59,10 @@ export function startEngineHost(
   const env = createEngineEnv({ allowPrivateNetwork: options.allowPrivateNetwork });
   const ctx = createEngineContext();
   if (options.isolatePort) {
-    const spawner = createRemoteSpawner(options.isolatePort, { wasm: bundleWasm() });
+    const spawner = createRemoteSpawner(options.isolatePort, {
+      wasm: bundleWasm(),
+      helloTimeoutMs: options.helloTimeoutMs,
+    });
     env.LOADER = cast<WorkerLoader>(new BrowserWorkerLoader({ spawner }));
     // V8 eval is blocked in the iframe, so the page's native-eval-first paths would only fail.
     env.KITESURF_NATIVE_EVAL = "";
