@@ -7,20 +7,33 @@
 
 import type { ConnectionTransport } from "puppeteer-core";
 
-export function messagePortPuppeteerTransport(port: MessagePort): ConnectionTransport {
+/** `dispose` frees what backs the port (the engine worker); it runs once, on either end's close. */
+export function messagePortPuppeteerTransport(
+  port: MessagePort,
+  dispose: () => void,
+): ConnectionTransport {
+  let disposed = false;
+  const release = function (): void {
+    if (disposed) return;
+    disposed = true;
+    dispose();
+  };
   const transport: ConnectionTransport = {
     send(message) {
       port.postMessage(message);
     },
     close() {
-      port.postMessage({ ksClose: { code: 1000, reason: "puppeteer closed" } });
-      port.close();
+      if (!disposed) port.postMessage({ ksClose: { code: 1000, reason: "puppeteer closed" } });
+      release();
     },
   };
   port.onmessage = (ev: MessageEvent) => {
     const data: unknown = ev.data;
     if (typeof data === "string") transport.onmessage?.(data);
-    else if (typeof data === "object" && data !== null && "ksClose" in data) transport.onclose?.();
+    else if (typeof data === "object" && data !== null && "ksClose" in data) {
+      release();
+      transport.onclose?.();
+    }
   };
   return transport;
 }
