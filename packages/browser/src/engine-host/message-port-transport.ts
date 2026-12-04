@@ -16,7 +16,16 @@ interface CloseFrame {
 }
 
 function isCloseFrame(data: unknown): data is CloseFrame {
-  return typeof data === "object" && data !== null && "ksClose" in data;
+  if (typeof data !== "object" || data === null || !("ksClose" in data)) return false;
+  const close = data.ksClose;
+  return (
+    typeof close === "object" &&
+    close !== null &&
+    "code" in close &&
+    typeof close.code === "number" &&
+    "reason" in close &&
+    typeof close.reason === "string"
+  );
 }
 
 export function messagePortTransport(port: MessagePort): CdpTransport {
@@ -28,20 +37,23 @@ export function messagePortTransport(port: MessagePort): CdpTransport {
     if (closed) return;
     closed = true;
     port.close();
-    for (const l of closeListeners) l({ code, reason, wasClean });
+    // A WebSocket close event is asynchronous; callers may not expect re-entrancy from close().
+    queueMicrotask(() => {
+      for (const l of closeListeners) l({ code, reason, wasClean });
+    });
+  };
+  // Frames that arrive before the first onMessage listener exists wait here, in order.
+  const early: Array<string | ArrayBuffer> = [];
+  const deliver = function (data: string | ArrayBuffer): void {
+    if (messageListeners.length === 0) early.push(data);
+    else for (const l of messageListeners) l(data);
   };
   port.onmessage = (ev: MessageEvent) => {
     const data: unknown = ev.data;
     if (isCloseFrame(data)) finish(data.ksClose.code, data.ksClose.reason, true);
-    else if (typeof data === "string" || data instanceof ArrayBuffer) {
-      for (const l of messageListeners) l(data);
-    }
+    else if (typeof data === "string" || data instanceof ArrayBuffer) deliver(data);
   };
-  port.addEventListener("messageerror", () => {
-    for (const l of errorListeners) {
-      l({ type: "messageerror", message: "message could not be cloned" });
-    }
-  });
+  // messageerror is per message: an uncloneable frame is dropped and the session carries on.
   return {
     send(text) {
       if (closed) throw new Error("transport is closed");
@@ -53,7 +65,10 @@ export function messagePortTransport(port: MessagePort): CdpTransport {
       port.postMessage(frame);
       finish(code, reason, true);
     },
-    onMessage: (l) => void messageListeners.push(l),
+    onMessage(l) {
+      messageListeners.push(l);
+      for (const data of early.splice(0)) l(data);
+    },
     onClose: (l) => void closeListeners.push(l),
     onError: (l) => void errorListeners.push(l),
   };

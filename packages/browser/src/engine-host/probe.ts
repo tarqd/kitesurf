@@ -6,11 +6,12 @@
 // minimum the session constructor and the browser-level CDP methods read.
 
 import { createTransportSession, type BrowserSession } from "../../../engine/src/cdp/connection.ts";
+import { baseEnv } from "./env-base.ts";
 import { messagePortTransport } from "./message-port-transport.ts";
 
-// Bindings the Workers runtime would supply. The probe leaves every binding absent.
+// Bindings the Workers runtime would supply. The probe wires none; touching one throws.
 function probeEnv(): Env {
-  return Object.assign({} as Env, { KITESURF_ENV: "browser", KITESURF_VERSION: "probe" });
+  return baseEnv({}, { KITESURF_ENV: "browser", KITESURF_VERSION: "probe" });
 }
 
 function probeContext(): ExecutionContext {
