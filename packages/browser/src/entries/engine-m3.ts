@@ -18,12 +18,13 @@ interface ConnectMessage {
   type?: string;
   proxyUrl?: string;
   allowPrivateNetwork?: boolean;
+  proxyToken?: string;
 }
 
 scope.addEventListener("message", (event: MessageEvent) => {
   const port = event.ports[0];
   if (!port) return;
-  const { proxyUrl, allowPrivateNetwork }: ConnectMessage = event.data;
-  startEngineHost(port, { proxyUrl, allowPrivateNetwork });
+  const { proxyUrl, allowPrivateNetwork, proxyToken }: ConnectMessage = event.data;
+  startEngineHost(port, { proxyUrl, allowPrivateNetwork, proxyToken });
 });
 scope.postMessage({ type: "ready" });
