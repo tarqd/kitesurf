@@ -5,12 +5,20 @@
 // The engine's `Env` as an explicit literal: every var at its wrangler.jsonc default, and every
 // binding the host does not wire a stub that throws a named error when touched.
 
+/**
+ * Reinterprets a value the host builds to stand in for a Workers type. SAFETY: every use pairs a
+ * structurally compatible browser object with the Workers interface; tests drive each path.
+ */
+export function cast<T>(value: unknown): T {
+  return value as T;
+}
+
 /** A binding stand-in: any property access or call fails, naming the binding. */
 export function unavailableBinding<T extends object>(name: string): T {
   const fail = function (): never {
     throw new Error(`${name} is not available in the browser host`);
   };
-  return new Proxy(fail, { get: fail, apply: fail, construct: fail }) as unknown as T;
+  return cast<T>(new Proxy(fail, { get: fail, apply: fail, construct: fail }));
 }
 
 export interface WiredBindings {
