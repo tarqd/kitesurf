@@ -3,8 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Stand-in for node:async_hooks. A synchronous stack: the store is visible to everything the
-// callback runs before it first awaits, and lost after that. Enough for the probe; the engine's
-// trace context only feeds log correlation. A real port would use AsyncContext or zones.
+// callback runs before it first awaits, and lost after that. Local tracing (KITESURF_ENV=local)
+// relies on context surviving awaits, so it must stay off in this host. A real port needs zones.
+
+const unsupported = function (method: string): never {
+  throw new Error(`AsyncLocalStorage.${method} is not supported in the browser host`);
+};
 
 export class AsyncLocalStorage<T> {
   #store: T | undefined;
@@ -21,5 +25,21 @@ export class AsyncLocalStorage<T> {
     } finally {
       this.#store = previous;
     }
+  }
+
+  enterWith(_store: T): void {
+    unsupported("enterWith");
+  }
+
+  exit<R>(_callback: () => R): R {
+    return unsupported("exit");
+  }
+
+  static snapshot(): never {
+    return unsupported("snapshot");
+  }
+
+  static bind(_fn: unknown): never {
+    return unsupported("bind");
   }
 }
