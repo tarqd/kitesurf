@@ -11,5 +11,7 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "playwright.config.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "playwright.config.ts"],
+  // The engine graph needs the Workers types; src/engine-host/tsconfig.json checks it.
+  "exclude": ["src/engine-host/**", "src/entries/engine-*.ts"]
 }

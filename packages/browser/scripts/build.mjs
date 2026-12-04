@@ -10,6 +10,7 @@ import { build } from "esbuild";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { engineHostBuildOptions } from "../src/engine-host/esbuild-options.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = join(ROOT, "dist");
@@ -25,11 +26,15 @@ for (const f of ["kitesurf_core_bg.wasm", "kitesurf_core.js", "kitesurf_core.glu
   else console.warn(`[browser] missing ${src}; run node scripts/build-wasm.mjs first`);
 }
 
-const entryPoints = existsSync(ENTRIES)
+const allEntries = existsSync(ENTRIES)
   ? readdirSync(ENTRIES)
       .filter((f) => f.endsWith(".ts"))
       .map((f) => join(ENTRIES, f))
   : [];
+// Entries that bundle the engine's module graph need the Workers-only stubs and text loaders.
+const isEngineEntry = (f) => /[\\/]engine-[^\\/]*\.ts$/.test(f);
+const entryPoints = allEntries.filter((f) => !isEngineEntry(f));
+const engineEntryPoints = allEntries.filter(isEngineEntry);
 
 await build({
   entryPoints,
@@ -43,3 +48,17 @@ await build({
   // Loaded-worker sources (page-script, dom-shim, page-renderer bundles) import as text.
   loader: { ".glue.js": "text", ".wasm": "binary" },
 });
+
+if (engineEntryPoints.length > 0) {
+  await build({
+    entryPoints: engineEntryPoints,
+    outdir: DIST,
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    platform: "browser",
+    sourcemap: true,
+    logLevel: "info",
+    ...engineHostBuildOptions,
+  });
+}
