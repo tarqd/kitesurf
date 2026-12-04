@@ -30,17 +30,33 @@ for (const f of ["kitesurf_core_bg.wasm", "kitesurf_core.js", "kitesurf_core.glu
   else console.warn(`[browser] missing ${src}; run node scripts/build-wasm.mjs first`);
 }
 
+// The engine bundle fetches the renderer wasm from here (src/engine-host/esbuild-options.mjs).
+{
+  const src = resolve(ROOT, "../renderer-core/pkg/renderer_core_bg.wasm");
+  mkdirSync(join(DIST, "renderer-core"), { recursive: true });
+  if (existsSync(src)) copyFileSync(src, join(DIST, "renderer-core", "renderer_core_bg.wasm"));
+  else console.warn(`[browser] missing ${src}; the renderer wasm build is needed`);
+}
+
 // puppeteer-core's browser build still reaches Node-only code through dynamic imports (the
-// `channel` connect path and launchers), which no browser run executes. Resolve it to nothing.
+// `channel` connect path and launchers), which no browser run executes. Resolve it, from
+// puppeteer-core alone, to a module whose every property access throws, so a use fails loudly.
 const nodeOnlyEmptyPlugin = {
   name: "kitesurf-node-only-empty",
   setup(b) {
-    b.onResolve({ filter: /^(node:.*|@puppeteer\/browsers)$/ }, (args) => ({
-      path: args.path,
-      namespace: "ks-node-only-empty",
-    }));
-    b.onLoad({ filter: /.*/, namespace: "ks-node-only-empty" }, () => ({
-      contents: "module.exports = {};",
+    b.onResolve({ filter: /^(node:.*|@puppeteer\/browsers)$/ }, (args) => {
+      if (!args.importer.replaceAll("\\", "/").includes("/node_modules/puppeteer-core/")) return;
+      return { path: args.path, namespace: "ks-node-only-empty" };
+    });
+    b.onLoad({ filter: /.*/, namespace: "ks-node-only-empty" }, (args) => ({
+      // The interop helpers probe `__esModule` and `then`; anything else is a real use.
+      contents: `const name = ${JSON.stringify(args.path)};
+module.exports = new Proxy({}, {
+  get(_, key) {
+    if (key === "__esModule" || key === "then" || typeof key === "symbol") return undefined;
+    throw new Error("kitesurf: " + name + " is Node-only and unavailable in the browser (" + String(key) + ")");
+  },
+});`,
       loader: "js",
     }));
   },
