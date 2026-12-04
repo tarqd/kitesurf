@@ -10,6 +10,7 @@ import { build } from "esbuild";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { workerTextPlugin } from "../src/loader/esbuild-plugin.mjs";
 import { engineHostBuildOptions } from "../src/engine-host/esbuild-options.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,6 +48,7 @@ await build({
   logLevel: "info",
   // Loaded-worker sources (page-script, dom-shim, page-renderer bundles) import as text.
   loader: { ".glue.js": "text", ".wasm": "binary" },
+  plugins: [workerTextPlugin],
 });
 
 if (engineEntryPoints.length > 0) {
