@@ -487,6 +487,10 @@ export const __ksStart = async function (
   };
   replaceEverywhere("close", close, true);
   eraseEverywhere("importScripts");
+  // Chromium's worker global has a native requestAnimationFrame that throws NotSupportedError.
+  // PageScript installs its own only when none is a function, so the native one must go.
+  eraseEverywhere("requestAnimationFrame");
+  eraseEverywhere("cancelAnimationFrame");
   makeInheritedAccessorsWritable();
   normalizeBlockedCodegen();
   polyfillRandomUUID();
