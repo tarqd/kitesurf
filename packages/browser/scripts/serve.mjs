@@ -11,6 +11,7 @@
 // KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers. KS_BROWSER_PORT=0
 // picks free ports; a `[browser-harness] ready {...}` line then reports all three as JSON.
 
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve } from "node:path";
@@ -73,6 +74,29 @@ function isolationHeaders(origin) {
   };
 }
 
+// The isolate host document (harness/isolate-host.html) confines the page code it runs: 'none' for
+// everything but blob: scripts and workers, wasm compilation and its own bootstrap bundle, which
+// is allowed by SRI hash rather than 'self' so page code cannot import other sandbox-origin
+// files. connect-src falls back to 'none': no fetch, XHR, WebSocket or EventSource.
+const ISOLATE_HOST_PATH = "/isolate-host.html";
+const ISOLATE_HOST_BUNDLE = "/dist/isolate-host.js";
+async function isolateHostDocument(html) {
+  const bundle = await readFile(resolvePath(ISOLATE_HOST_BUNDLE));
+  const hash = `sha256-${createHash("sha256").update(bundle).digest("base64")}`;
+  return {
+    body: html.toString().replace("@INTEGRITY@", hash),
+    csp: `default-src 'none'; script-src blob: '${hash}' 'wasm-unsafe-eval'; worker-src blob:`,
+  };
+}
+
+// Every request any of the three servers saw, newest last, for tests that must show a URL was
+// never fetched. GET /__ks_requests returns it as JSON.
+const requestLog = [];
+const logRequest = (label, req) => {
+  requestLog.push({ server: label, method: req.method, url: req.url });
+  if (requestLog.length > 10_000) requestLog.shift();
+};
+
 const guardedFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE });
 
 // Runs the proxy handler on a Node request and streams its response, ending the upstream fetch
@@ -132,6 +156,12 @@ function listening(server, port, label) {
 function start(port, origin) {
   const server = createServer({ maxHeaderSize: 256 * 1024 }, async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === "/__ks_requests") {
+      res.writeHead(200, { ...isolationHeaders(origin), "Content-Type": MIME[".json"] });
+      res.end(JSON.stringify(requestLog));
+      return;
+    }
+    logRequest(origin, req);
     if (url.pathname === "/__health") {
       res.writeHead(200, isolationHeaders(origin)).end("ok");
       return;
@@ -156,9 +186,12 @@ function start(port, origin) {
     try {
       if (file && (await stat(file)).isDirectory()) file = join(file, "index.html");
       if (!file) throw new Error("not found");
-      const body = await readFile(file);
+      let body = await readFile(file);
+      let csp;
+      if (url.pathname === ISOLATE_HOST_PATH) ({ body, csp } = await isolateHostDocument(body));
       res.writeHead(200, {
         ...isolationHeaders(origin),
+        ...(csp ? { "Content-Security-Policy": csp } : {}),
         "Content-Type": MIME[extname(file)] || "application/octet-stream",
       });
       res.end(body);
@@ -177,6 +210,7 @@ const escapeHtml = (text) => text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)
 function startFixtures(port) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    logRequest("fixtures", req);
     const base = { "Cache-Control": "no-store" };
     if (url.pathname === "/cookie-redirect") {
       res.writeHead(302, {
