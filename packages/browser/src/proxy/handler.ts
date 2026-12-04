@@ -27,13 +27,9 @@ export interface ProxyOptions {
   maxBodyBytes?: number;
   /** Value for Access-Control-Allow-Origin; "*" suits a credential-free proxy. */
   allowOrigin?: string;
-  /**
-   * Resolves a hostname to the addresses a connection would use; a target is refused when any
-   * is not public. A Worker has no DNS API and relies on `global_fetch_strictly_public`
-   * instead; a Node server passes one. It cannot close a rebinding race between this lookup
-   * and the connection, so it narrows the hostname-only check rather than replacing a
-   * network-level egress policy.
-   */
+  // Resolves a hostname to its addresses; a target is refused if any is not public. A Worker has
+  // no DNS API and relies on global_fetch_strictly_public; Node passes one. A lookup cannot
+  // close a DNS-rebinding race with the connection, so it narrows the hostname check only.
   resolve?: (hostname: string) => Promise<string[]>;
   /** The transport, for tests. */
   fetch?: (input: string, init: RequestInit) => Promise<Response>;
