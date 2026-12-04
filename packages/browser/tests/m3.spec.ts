@@ -7,6 +7,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -29,40 +30,75 @@ interface M3Cdp {
 }
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const PORT = Number(process.env.KS_BROWSER_PORT || 4173);
 // The default server refuses private proxy targets. This one, started below, allows them so the
 // fixtures origin (a loopback address) is reachable; the engine's own check is a separate switch.
-const OPEN_PORT = PORT + 100;
-const OPEN = `http://127.0.0.1:${OPEN_PORT}`;
-const FIXTURES = `http://127.0.0.1:${OPEN_PORT + 2}`;
+// It picks free ports, so parallel runs and other servers never collide with it.
+let OPEN = "";
+let FIXTURES = "";
 
 let server: ChildProcess | undefined;
+
+// A detached child leads its own process group, so one signal ends it and anything it spawned.
+function stopServer(): void {
+  const pid = server?.pid;
+  server = undefined;
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {}
+}
+
+// Resolves with the ports the server reports once all its origins listen; rejects as soon as
+// the child exits or errors, instead of polling a port nothing will open.
+function serverPorts(child: ChildProcess): Promise<{ host: number; fixtures: number }> {
+  return new Promise((resolvePorts, reject) => {
+    let output = "";
+    const timer = setTimeout(
+      () => reject(new Error(`the server reported no ports in 15s:\n${output}`)),
+      15_000,
+    );
+    const fail = (reason: string): void => {
+      clearTimeout(timer);
+      reject(new Error(`${reason}:\n${output}`));
+    };
+    child.once("error", (error) => fail(`the server failed to start (${error.message})`));
+    child.once("exit", (code, signal) => fail(`the server exited (${code ?? signal})`));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      const ready = /\[browser-harness\] ready (\{.*\})/.exec(output);
+      if (!ready?.[1]) return;
+      clearTimeout(timer);
+      resolvePorts(JSON.parse(ready[1]));
+    });
+    child.stderr?.on("data", (chunk: Buffer) => void (output += chunk.toString()));
+  });
+}
 
 // One worker runs the file, so the one server it starts is not shared with another worker.
 test.describe.configure({ mode: "serial" });
 
 test.beforeAll(async () => {
-  server = spawn("node", ["scripts/serve.mjs"], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      KS_BROWSER_PORT: String(OPEN_PORT),
-      KS_PROXY_ALLOW_PRIVATE: "1",
-    },
-    stdio: "ignore",
-  });
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    try {
-      if ((await fetch(`${OPEN}/__health`)).ok) return;
-    } catch {}
-    if (Date.now() > deadline) throw new Error("the private-allowing server did not start");
-    await new Promise((r) => setTimeout(r, 100));
+  try {
+    server = spawn("node", ["scripts/serve.mjs"], {
+      cwd: ROOT,
+      detached: true,
+      env: { ...process.env, KS_BROWSER_PORT: "0", KS_PROXY_ALLOW_PRIVATE: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const ports = await serverPorts(server);
+    OPEN = `http://127.0.0.1:${ports.host}`;
+    FIXTURES = `http://127.0.0.1:${ports.fixtures}`;
+    const health = await fetch(`${OPEN}/__health`);
+    await health.body?.cancel();
+    if (!health.ok) throw new Error(`the server's health check answered ${health.status}`);
+  } catch (error) {
+    stopServer();
+    throw error;
   }
 });
 
 test.afterAll(() => {
-  server?.kill();
+  stopServer();
 });
 
 async function send(page: Page, method: string, params?: object, sessionId?: string) {
@@ -250,5 +286,127 @@ test.describe("navigation through the fetch proxy", () => {
         ),
       )
       .toBe(true);
+  });
+});
+
+interface Echo {
+  method: string;
+  contentType: string | null;
+  body: string;
+  length: number;
+}
+
+test.describe("request bodies through the fetch proxy", () => {
+  test.setTimeout(120_000);
+
+  // A page on the fixtures origin, so its own POSTs to /echo-body are same-origin and the only
+  // thing under test is the engine's egress path with a body.
+  async function pageOnFixtures(page: Page): Promise<string> {
+    const sessionId = await openTarget(page, OPEN, `?allowPrivate=1`);
+    await navigate(page, sessionId, `${FIXTURES}/echo.html`);
+    await expect
+      .poll(() => evaluate(page, sessionId, "document.body ? document.body.textContent : ''"), {
+        timeout: 30_000,
+      })
+      .toContain("cookie=[");
+    return sessionId;
+  }
+
+  test("a fetch POST with a string body keeps its body and content type", async ({ page }) => {
+    const sessionId = await pageOnFixtures(page);
+    const echo: Echo = await evaluate(
+      page,
+      sessionId,
+      `fetch("/echo-body", { method: "POST", body: "hello=world" }).then((r) => r.json())`,
+    );
+    expect(echo.method).toBe("POST");
+    expect(echo.body).toBe("hello=world");
+    expect(echo.contentType).toMatch(/^text\/plain/);
+    expect(await page.evaluate(() => (Reflect.get(window, "cdp") as M3Cdp).workerErrors)).toEqual(
+      [],
+    );
+  });
+
+  test("a FormData POST reaches the server as multipart", async ({ page }) => {
+    const sessionId = await pageOnFixtures(page);
+    const echo: Echo = await evaluate(
+      page,
+      sessionId,
+      `(() => { const f = new FormData(); f.append("field", "v\u00e9"); f.append("other", "2");
+        return fetch("/echo-body", { method: "POST", body: f }).then((r) => r.json()); })()`,
+    );
+    expect(echo.contentType).toMatch(/^multipart\/form-data; boundary=/);
+    expect(echo.body).toContain('name="field"');
+    expect(echo.body).toContain('name="other"');
+  });
+
+  test("an XHR POST keeps its body and content type", async ({ page }) => {
+    const sessionId = await pageOnFixtures(page);
+    const echo: Echo = await evaluate(
+      page,
+      sessionId,
+      `new Promise((resolve, reject) => {
+        const x = new XMLHttpRequest();
+        x.open("POST", "/echo-body");
+        x.setRequestHeader("content-type", "application/x-www-form-urlencoded");
+        x.onload = () => resolve(JSON.parse(x.responseText));
+        x.onerror = () => reject(new Error("xhr failed"));
+        x.send("a=1&b=2");
+      })`,
+    );
+    expect(echo.method).toBe("POST");
+    expect(echo.body).toBe("a=1&b=2");
+    expect(echo.contentType).toBe("application/x-www-form-urlencoded");
+  });
+
+  test("a POST paused and continued under Fetch.enable keeps its body", async ({ page }) => {
+    const sessionId = await pageOnFixtures(page);
+    await ok(page, "Fetch.enable", { patterns: [{ urlPattern: "*/echo-body*" }] }, sessionId);
+    await evaluate(
+      page,
+      sessionId,
+      `window.__echo = fetch("/echo-body", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paused: true }),
+      }).then((r) => r.json()); 0`,
+    );
+    await expect
+      .poll(async () => (await events(page, "Fetch.requestPaused")).length, { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    const paused = (await events(page, "Fetch.requestPaused"))[0]!.params!;
+    const headers = Object.entries(paused.request.headers as Record<string, string>).map(
+      ([name, value]) => ({ name, value }),
+    );
+    headers.push({ name: "x-continued", value: "1" });
+    await ok(page, "Fetch.continueRequest", { requestId: paused.requestId, headers }, sessionId);
+    const echo: Echo = await evaluate(page, sessionId, "window.__echo");
+    expect(echo.body).toBe('{"paused":true}');
+    expect(echo.contentType).toBe("application/json");
+  });
+});
+
+test.describe("the dev proxy's own gate", () => {
+  // `fetch` cannot set Host, so this talks HTTP directly.
+  function post(headers: Record<string, string>): Promise<number> {
+    return new Promise((resolveStatus, reject) => {
+      const req = httpRequest(
+        `${OPEN}/__ks_proxy`,
+        { method: "POST", headers: { "x-ks-url": `${FIXTURES}/echo.html`, ...headers } },
+        (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  test("a foreign Origin or Host is refused", async () => {
+    expect(await post({ origin: "https://evil.example" })).toBe(403);
+    expect(await post({})).toBe(403);
+    expect(await post({ origin: OPEN, host: "evil.example" })).toBe(403);
+    expect(await post({ origin: OPEN })).toBe(200);
   });
 });
