@@ -3,7 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // The seam between a ClientConnection and whatever carries its CDP messages: a WebSocket in a
-// Worker, a MessagePort in a browser. Each on* registers one listener and is called before start().
+// Worker, a MessagePort in a browser. Each on* adds a listener, and a transport may hold several.
+// ClientConnection.start() adds its own. A close listener may run asynchronously, as a WebSocket
+// close event does.
 
 /** A close the peer or the transport reported. */
 export interface TransportClose {
@@ -51,12 +53,8 @@ export function webSocketTransport(server: WebSocket): CdpTransport {
           wasClean: Boolean(c.wasClean),
         });
       }),
-    onError: (listener) => server.addEventListener("error", (ev) => listener(transportError(ev))),
+    // workerd's error event carries an `error` the DOM ErrorEvent type does not declare.
+    onError: (listener) =>
+      server.addEventListener("error", (ev) => listener(ev as Event & TransportError)),
   };
-}
-
-// workerd's error event carries an `error` the DOM ErrorEvent type does not declare.
-function transportError(ev: Event): TransportError {
-  const e: TransportError = ev;
-  return e;
 }

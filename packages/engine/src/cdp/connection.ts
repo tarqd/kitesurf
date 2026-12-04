@@ -844,21 +844,27 @@ export function createTransportSession(
   ctx: ExecutionContext,
   opts: TransportSessionOptions = {},
 ): { session: BrowserSession; client: ClientConnection } {
-  const request = new Request(opts.url ?? "https://kitesurf.invalid/devtools/browser", {
-    headers: opts.headers,
-  });
-  const params = parseConnectionParams(request);
-  const session = new BrowserSession(request, env, ctx, params, {
-    host: opts.host,
-    externalOutbound: opts.externalOutbound,
-    egress: () => opts.host?.egress?.(env, ctx),
-  });
-  const client = session.attachClient(transport, params, {
-    exemptIdleDeadline: opts.exemptIdleDeadline,
-    onCtx: opts.onCtx,
-    onDispatch: opts.onDispatch,
-  });
-  return { session, client };
+  try {
+    const request = new Request(opts.url ?? "https://kitesurf.invalid/devtools/browser", {
+      headers: opts.headers,
+    });
+    const params = parseConnectionParams(request);
+    const session = new BrowserSession(request, env, ctx, params, {
+      host: opts.host,
+      externalOutbound: opts.externalOutbound,
+      egress: () => opts.host?.egress?.(env, ctx),
+    });
+    const client = session.attachClient(transport, params, {
+      exemptIdleDeadline: opts.exemptIdleDeadline,
+      onCtx: opts.onCtx,
+      onDispatch: opts.onDispatch,
+    });
+    return { session, client };
+  } catch (e) {
+    // The transport is already open and nothing else owns it, so close it or the client hangs.
+    transport.close(1011, "kitesurf: session setup failed");
+    throw e;
+  }
 }
 
 function pickHeaders(request: Request, names: readonly string[] = []): Record<string, string> {
