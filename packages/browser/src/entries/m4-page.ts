@@ -14,7 +14,12 @@ interface CdpMessage {
   id?: number;
 }
 
-const sandbox = `${location.protocol}//${location.hostname}:${Number(location.port) + 1}`;
+// The server fills the meta tag with the isolate host's origin, which must be another site
+// (scripts/serve.mjs: localhost for a page on 127.0.0.1, or KS_ISOLATE_ORIGIN).
+const sandbox = document
+  .querySelector<HTMLMetaElement>('meta[name="ks-isolate-origin"]')!
+  .content.replace(/\/$/, "");
+if (!sandbox.startsWith("http")) throw new Error("the page has no isolate host origin");
 const frame = mountIsolateFrame(`${sandbox}/isolate-host.html`);
 // ?helloTimeoutMs=… shortens the wait for a host that fails to boot (tests).
 const helloTimeoutMs =
