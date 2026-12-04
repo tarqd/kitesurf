@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerTextPlugin } from "../loader/esbuild-plugin.mjs";
+import { esbuildTwinGuard } from "../../../../scripts/declaration-twin-guard.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PACKAGES = resolve(HERE, "../../..");
@@ -60,7 +61,8 @@ export const engineHostBuildOptions = {
   // workerTextPlugin: the loader embeds its worker-side shim as text.
   // The engine program is Workers-typed, so env.ts sees the loader through loader-types.ts.
   alias: { "browser-worker-loader": join(HERE, "../loader/index.ts") },
-  plugins: [workerTextPlugin, engineHostPlugin()],
+  // esbuildTwinGuard: fails the build if a declaration twin (loader-types.ts) is ever bundled.
+  plugins: [workerTextPlugin, engineHostPlugin(), esbuildTwinGuard],
   loader: { ".glue.js": "text", ".wasm": "binary", ".css": "text", ".dat": "text" },
   define: { "process.env.NODE_ENV": '"production"' },
 };

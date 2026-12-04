@@ -11,6 +11,7 @@ import { resolve } from "node:path";
 
 export const workerTextPlugin = {
   name: "worker-text",
+  /** @param {import("esbuild").PluginBuild} b @returns {void} */
   setup(b) {
     b.onResolve({ filter: /\?worker-text$/ }, (args) => ({
       path: resolve(args.resolveDir, args.path.replace(/\?worker-text$/, "")),

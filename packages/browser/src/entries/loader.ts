@@ -6,6 +6,7 @@
 // and reports plain data, so the spec only asserts on the results.
 
 import { BrowserWorkerLoader, RpcTarget, type BrowserWorkerCode } from "../loader/index.ts";
+import { blobCacheStats, setBlobCacheBudget } from "../loader/transform.ts";
 
 const loader = new BrowserWorkerLoader();
 
@@ -15,7 +16,8 @@ const ADD_WASM = new Uint8Array([
   100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11,
 ]);
 
-const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const message = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 const settle = (promise: Promise<unknown>): Promise<string> =>
   promise.then(
     (v) => `resolved:${String(v)}`,
@@ -87,7 +89,7 @@ const scenarios = {
         },
         "helper.cjs": { cjs: `exports.name = "helper";` },
         "esm.js": { js: `export const value = "esm";` },
-        "note.txt": { text: "hello \"text\"\nline2" },
+        "note.txt": { text: 'hello "text"\nline2' },
         "conf.json": { json: { a: [1, 2, { b: null }], c: "d" } },
         "blob.bin": { data: new Uint8Array([1, 2, 3, 250]).buffer },
         "add.wasm": { wasm: ADD_WASM },
@@ -202,10 +204,13 @@ const scenarios = {
     };
     const ep = loader.load(code).getEntrypoint<any>("Svc");
     const seen: number[] = [];
-    const mapped = await ep.mapAll((n: number) => {
-      seen.push(n);
-      return n * 10;
-    }, [1, 2, 3]);
+    const mapped = await ep.mapAll(
+      (n: number) => {
+        seen.push(n);
+        return n * 10;
+      },
+      [1, 2, 3],
+    );
     ep[Symbol.dispose]();
     return { mapped: Array.from(mapped as number[]), seen };
   },
@@ -232,7 +237,10 @@ const scenarios = {
         async fetch(request: Request) {
           seen.push(`${request.method} ${request.url}`);
           if (request.method === "POST") {
-            return Response.json({ body: await request.text(), header: request.headers.get("x-test") });
+            return Response.json({
+              body: await request.text(),
+              header: request.headers.get("x-test"),
+            });
           }
           return new Response("intercepted " + new URL(request.url).pathname, { status: 218 });
         },
@@ -290,7 +298,7 @@ const scenarios = {
     return { hang: await hang, after: await settle(ep.ping()) };
   },
 
-  async disposeTerminates() {
+  async disposeKeepsWorker() {
     const channel = new BroadcastChannel("ks-loader-heartbeat");
     let beats = 0;
     channel.onmessage = () => beats++;
@@ -309,11 +317,25 @@ const scenarios = {
     await sleep(100);
     const beatsWhileAlive = beats;
     ep[Symbol.dispose]();
-    await sleep(100);
     const atDispose = beats;
-    await sleep(200);
+    await sleep(100);
+    const grewAfterEntrypointDispose = beats - atDispose;
+    const again = loaded.getEntrypoint<any>("Svc");
+    const pingAgain = await again.ping();
+    const terminatedAfterEntrypointDispose = loaded.terminated;
+    loaded[Symbol.dispose]();
+    await sleep(100);
+    const atKill = beats;
+    await sleep(150);
     channel.close();
-    return { beatsWhileAlive, grewAfterDispose: beats - atDispose, terminated: loaded.terminated };
+    return {
+      beatsWhileAlive,
+      grewAfterEntrypointDispose,
+      pingAgain,
+      terminatedAfterEntrypointDispose,
+      grewAfterLoadedDispose: beats - atKill,
+      terminated: loaded.terminated,
+    };
   },
 
   async loadFailure() {
@@ -343,11 +365,548 @@ const scenarios = {
   },
 };
 
+const OUTBOUND_ECHO: BrowserWorkerCode["globalOutbound"] = {
+  async fetch(request: Request) {
+    return new Response("via-outbound " + new URL(request.url).pathname, { status: 218 });
+  },
+};
+
+const scenarios2 = {
+  async lockdown() {
+    const code: BrowserWorkerCode = {
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          const attempt = async (f) => { try { return await f(); } catch (e) { return "err:" + e.name; } };
+          const body = async (r) => r.status + ":" + await r.text();
+          export class Svc extends WorkerEntrypoint {
+            async probe() {
+              const url = "https://never.example.invalid/x";
+              const out = {};
+              out.deleteFetch = await attempt(async () => { delete self.fetch; return await body(await fetch(url)); });
+              out.protoFetch = await attempt(async () => body(await WorkerGlobalScope.prototype.fetch.call(self, url)));
+              out.redefine = await attempt(async () => {
+                Object.defineProperty(self, "fetch", { value: 1, configurable: true });
+                return "redefined";
+              });
+              out.chainFetch = await attempt(async () =>
+                body(await Object.getPrototypeOf(Object.getPrototypeOf(globalThis)).fetch.call(globalThis, url)),
+              );
+              out.protoOwners = [Object.getPrototypeOf(self), Object.getPrototypeOf(Object.getPrototypeOf(self))].filter((p) => Object.hasOwn(p, "fetch") || Object.hasOwn(p, "importScripts") || Object.hasOwn(p, "close")).length;
+              out.protoLocation = Object.getOwnPropertyDescriptor(WorkerGlobalScope.prototype, "location");
+              out.protoNavigator = Object.getOwnPropertyDescriptor(WorkerGlobalScope.prototype, "navigator");
+              out.nativeClose = await attempt(async () => Object.getPrototypeOf(Object.getPrototypeOf(self)).close.call(self));
+              out.closeConfigurable = Object.getOwnPropertyDescriptor(self, "close").configurable;
+              await attempt(async () => delete self.caches);
+              await attempt(async () => delete self.indexedDB);
+              out.caches = typeof caches;
+              out.indexedDB = typeof indexedDB;
+              out.broadcast = typeof BroadcastChannel;
+              out.fontFace = typeof FontFace;
+              out.wsStream = typeof WebSocketStream;
+              out.importScripts = typeof importScripts;
+              out.protoCaches = typeof Object.getOwnPropertyDescriptor(WorkerGlobalScope.prototype, "caches")?.value;
+              out.protoImportScripts = typeof WorkerGlobalScope.prototype.importScripts;
+              return out;
+            }
+          }`,
+      },
+      globalOutbound: OUTBOUND_ECHO,
+    };
+    const loaded = loader.load(code);
+    const ep = loaded.getEntrypoint<any>("Svc");
+    const routed = await ep.probe();
+    loaded.terminate();
+    const blocked = loader.load({ ...code, globalOutbound: null }).getEntrypoint<any>("Svc");
+    const blockedOut = await blocked.probe();
+    return { routed, blockedFetch: blockedOut.deleteFetch, blockedProto: blockedOut.protoFetch };
+  },
+
+  async globalsHardening() {
+    const source = `
+      import { WorkerEntrypoint } from "cloudflare:workers";
+      export class Svc extends WorkerEntrypoint {
+        probe() {
+          const out = {};
+          let p = Object.getPrototypeOf(self);
+          const owners = [];
+          while (p && p !== Object.prototype) {
+            for (const k of ["fetch", "importScripts", "close", "location", "navigator"]) {
+              if (Object.hasOwn(p, k)) owners.push(k);
+            }
+            p = Object.getPrototypeOf(p);
+          }
+          out.owners = owners;
+          out.fetchType = typeof fetch;
+          out.importScripts = typeof importScripts;
+          self.location = "assigned";
+          out.locationAssigned = self.location;
+          delete self.location;
+          out.locationAfterDelete = typeof self.location;
+          self.navigator = "assigned";
+          out.navigatorAssigned = self.navigator;
+          delete self.navigator;
+          out.navigatorAfterDelete = typeof self.navigator;
+          out.cryptoWritable = Object.getOwnPropertyDescriptor(self, "crypto")?.writable ?? "inherited";
+          return out;
+        }
+      }`;
+    const modes = {
+      native: undefined,
+      routed: OUTBOUND_ECHO,
+      blocked: null,
+    } as const;
+    const out: Record<string, unknown> = {};
+    for (const [mode, outbound] of Object.entries(modes)) {
+      const loaded = loader.load({
+        mainModule: "main.js",
+        modules: { "main.js": source },
+        globalOutbound: outbound,
+      });
+      out[mode] = await loaded.getEntrypoint<any>("Svc").probe();
+      loaded.terminate();
+    }
+    return out;
+  },
+
+  async deathMessages() {
+    const gone = /execution context which hosts this/i;
+    const mk = (extra: Partial<BrowserWorkerCode> = {}) =>
+      loader.load({
+        mainModule: "main.js",
+        modules: {
+          "main.js": `
+            import { WorkerEntrypoint, abortIsolate } from "cloudflare:workers";
+            export class Svc extends WorkerEntrypoint {
+              ping() { return 1; }
+              hang() { return new Promise(() => {}); }
+              die() { abortIsolate("x"); }
+              nativeClose() { return Object.getPrototypeOf(Object.getPrototypeOf(self)).close.call(self); }
+            }`,
+        },
+        ...extra,
+      });
+    const matches = async (p: Promise<unknown>) => gone.test(await settle(p));
+    const out: Record<string, boolean> = {};
+    const terminated = mk();
+    const t = terminated.getEntrypoint<any>("Svc");
+    await t.ping();
+    const pending = matches(t.hang());
+    terminated.terminate("x");
+    out.terminatePending = await pending;
+    out.terminateLater = await matches(t.ping());
+    const disposed = mk();
+    const d = disposed.getEntrypoint<any>("Svc");
+    await d.ping();
+    disposed[Symbol.dispose]();
+    out.dispose = await matches(d.ping());
+    const aborted = mk();
+    const a = aborted.getEntrypoint<any>("Svc");
+    await a.ping();
+    out.abort = await matches(a.die());
+    out.abortLater = await matches(a.ping());
+    const throws = loader.load({
+      mainModule: "main.js",
+      modules: { "main.js": `throw new Error("boom");` },
+    });
+    out.failedStart = await matches(throws.getEntrypoint<any>("X").ping());
+    out.failedWhenReady = await matches(throws.whenReady());
+    const bypass = mk();
+    const b = bypass.getEntrypoint<any>("Svc");
+    await b.ping();
+    out.nativeCloseBlocked = await Promise.race([
+      settle(b.nativeClose()).then((r) => /rejected:.*(not a function|undefined)/.test(r)),
+      sleep(1500).then(() => false),
+    ]);
+    return out;
+  },
+
+  async heartbeat() {
+    const loaded = loader.load({
+      heartbeatMs: 50,
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            ping() { return 1; }
+            spin() { for (;;) {} }
+          }`,
+      },
+    });
+    const ep = loaded.getEntrypoint<any>("Svc");
+    await ep.ping();
+    await sleep(300);
+    const aliveAfterIdle = loaded.terminated;
+    const t0 = performance.now();
+    const spin = await Promise.race([settle(ep.spin()), sleep(3000).then(() => "HANG")]);
+    return { aliveAfterIdle, spin, elapsed: performance.now() - t0 };
+  },
+
+  async evalImportGap(url: string): Promise<string> {
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            async tryImport(url) {
+              try { await (0, eval)("import(" + JSON.stringify(url) + ")"); return "loaded"; }
+              catch (e) { return "blocked"; }
+            }
+          }`,
+      },
+      globalOutbound: OUTBOUND_ECHO,
+    });
+    return await loaded.getEntrypoint<any>("Svc").tryImport(url);
+  },
+
+  async sloppyCjs() {
+    const code: BrowserWorkerCode = {
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          import sloppy from "./sloppy.cjs";
+          import strict from "./strict.cjs";
+          export class Svc extends WorkerEntrypoint {
+            async inspect() {
+              return { sloppy: { ...sloppy, dyn: undefined }, strict, dyn: await sloppy.dyn(), leaked: typeof globalThis.undeclaredGlobal };
+            }
+          }`,
+        "sloppy.cjs": {
+          cjs: `
+            undeclaredGlobal = 5;
+            var viaWith;
+            with ({ w: 7 }) { viaWith = w; }
+            // require("./boom.js") in a comment, and in a string: "require('./boom.js')"
+            module.exports = {
+              assigned: undeclaredGlobal,
+              viaWith,
+              thisIsExports: this === exports,
+              thisIsModuleExports: this === module.exports,
+              fnThis: (function () { return this === globalThis; })(),
+              dyn: () => import("./esm.js").then((m) => m.value),
+            };`,
+        },
+        "strict.cjs": {
+          cjs: `"use strict";
+            let r;
+            try { undeclaredStrict = 1; r = "no throw"; } catch (e) { r = e.name; }
+            module.exports = { r };`,
+        },
+        "esm.js": `export const value = "esm";`,
+        "boom.js": `throw new Error("boom.js must not be evaluated");`,
+      },
+    };
+    const ep = loader.load(code).getEntrypoint<any>("Svc");
+    return await ep.inspect();
+  },
+
+  async abortFetch() {
+    let outboundAborted = false;
+    let outboundStarted = 0;
+    const code: BrowserWorkerCode = {
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            async slow() {
+              const c = new AbortController();
+              setTimeout(() => c.abort(), 50);
+              try { await fetch("https://x.test/slow", { signal: c.signal }); return "resolved"; }
+              catch (e) { return e.name; }
+            }
+            async pre() {
+              try { await fetch("https://x.test/pre", { signal: AbortSignal.abort() }); return "resolved"; }
+              catch (e) { return e.name; }
+            }
+          }`,
+      },
+      globalOutbound: {
+        async fetch(request: Request) {
+          outboundStarted++;
+          request.signal.addEventListener("abort", () => (outboundAborted = true));
+          await sleep(1000);
+          return new Response("late");
+        },
+      },
+    };
+    const loaded = loader.load(code);
+    const ep = loaded.getEntrypoint<any>("Svc");
+    await ep.pre();
+    const startedAfterPre = outboundStarted;
+    const t0 = performance.now();
+    const name = await ep.slow();
+    const elapsed = performance.now() - t0;
+    await sleep(100);
+    loaded.terminate();
+    return { name, elapsed, outboundAborted, startedAfterPre };
+  },
+
+  async selfClose() {
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            ping() { return 1; }
+            die() { close(); return new Promise(() => {}); }
+          }`,
+      },
+    });
+    const ep = loaded.getEntrypoint<any>("Svc");
+    await ep.ping();
+    const race = (p: Promise<string>) => Promise.race([p, sleep(1500).then(() => "HANG")]);
+    const die = await race(settle(ep.die()));
+    const after = await race(settle(ep.ping()));
+    return { die, after, terminated: loaded.terminated };
+  },
+
+  async entrypointRpc() {
+    const mk = () =>
+      loader.load({
+        mainModule: "main.js",
+        modules: {
+          "main.js": `
+            import { WorkerEntrypoint } from "cloudflare:workers";
+            export class Svc extends WorkerEntrypoint {
+              ping() { return "pong:" + this.ctx.props.id; }
+              async callPeer(peer) { return await peer.ping(); }
+              async viaEnv() { return await this.env.peer.ping(); }
+            }`,
+        },
+      });
+    const bLoaded = mk();
+    const b = bLoaded.getEntrypoint<any>("Svc", { props: { id: "b" } });
+    const aLoaded = mk();
+    const a = aLoaded.getEntrypoint<any>("Svc", { props: { id: "a" } });
+    const viaArg = await a.callPeer(b);
+    const stillUsableAfterArg = await b.ping();
+    const loadedC = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            async viaEnv() { return await this.env.peer.ping(); }
+          }`,
+      },
+      env: { peer: b },
+    });
+    const c = loadedC.getEntrypoint<any>("Svc");
+    const viaEnv = await c.viaEnv();
+    const viaEnvAgain = await c.viaEnv();
+    const stillUsableAfterEnv = await b.ping();
+    const awaited = await (async () => b)();
+    const thenIsHidden = (b as any).then === undefined;
+    return {
+      viaArg,
+      stillUsableAfterArg,
+      viaEnv,
+      viaEnvAgain,
+      stillUsableAfterEnv,
+      awaitedPing: await awaited.ping(),
+      thenIsHidden,
+    };
+  },
+
+  async entrypointShapes() {
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint {
+            get g() { return "getter:" + this.ctx.props.x; }
+            get env2() { return this.env.K; }
+            m() { return "method"; }
+          }
+          export default {
+            fetch(request, env, ctx) { return new Response("obj:" + env.K + ":" + ctx.props.x + ":" + new URL(request.url).pathname); },
+            other() { return "other"; },
+          };`,
+      },
+      env: { K: "k" },
+    });
+    const svc = loaded.getEntrypoint<any>("Svc", { props: { x: "p" } });
+    const getter = await svc.g;
+    const env2 = await svc.env2;
+    const method = await svc.m();
+    const obj = loaded.getEntrypoint<any>(undefined, { props: { x: "q" } });
+    const res = await obj.fetch(new Request("https://h.test/path"));
+    return { getter, env2, method, fetchText: await res.text(), other: await obj.other() };
+  },
+
+  async jsonProto() {
+    const value = JSON.parse('{"__proto__":{"polluted":1},"a":2}');
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          import conf from "./conf.json" with { type: "json" };
+          export class Svc extends WorkerEntrypoint {
+            inspect() {
+              return {
+                keys: Object.keys(conf),
+                protoIsObject: Object.getPrototypeOf(conf) === Object.prototype,
+                ownProto: JSON.stringify(Object.getOwnPropertyDescriptor(conf, "__proto__")?.value),
+                polluted: conf.polluted ?? null,
+              };
+            }
+          }`,
+        "conf.json": { json: value },
+      },
+    });
+    return await loaded.getEntrypoint<any>("Svc").inspect();
+  },
+
+  async readiness() {
+    const t0 = performance.now();
+    const slow = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          self.postMessage({ type: "ks-ready" });
+          self.postMessage(null);
+          self.postMessage(undefined);
+          self.postMessage("ks-ready");
+          await new Promise((r) => setTimeout(r, 300));
+          export class Svc extends WorkerEntrypoint { ping() { return 1; } }`,
+      },
+    });
+    await slow.whenReady();
+    const slowMs = performance.now() - t0;
+    const ok = await slow.getEntrypoint<any>("Svc").ping();
+    const failing = loader.load({
+      mainModule: "main.js",
+      modules: { "main.js": `throw new Error("boom at eval");` },
+    });
+    const failed = await settle(failing.whenReady());
+    const hanging = loader.load({
+      mainModule: "main.js",
+      modules: { "main.js": `await new Promise(() => {}); export default class {}` },
+    });
+    const pending = settle(hanging.whenReady());
+    await sleep(50);
+    hanging.terminate("test");
+    const terminated = await pending;
+    const afterTerminate = await settle(hanging.whenReady());
+    const missing = await settle(
+      loader
+        .load({ mainModule: "main.js", modules: { "main.js": `import "./gone.js";` } })
+        .whenReady(),
+    );
+    return { slowMs, ok, failed, terminated, afterTerminate, missing };
+  },
+
+  async resolution() {
+    const dup = await settle(
+      loader
+        .load({
+          mainModule: "a.js",
+          modules: { "a.js": "export default 1", "./a.js": "export default 2" },
+        })
+        .whenReady(),
+    );
+    const blobName = "blob:https://e.test/a//b.js";
+    const dataName = "data:text/javascript,export const v = 7";
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          import b from ${JSON.stringify(blobName)};
+          import { v } from ${JSON.stringify(dataName)};
+          export class Svc extends WorkerEntrypoint { get() { return b + ":" + v; } }`,
+        [blobName]: `export default "blob";`,
+        [dataName]: `export const v = 7;`,
+      },
+    });
+    return { dup, urlLike: await loaded.getEntrypoint<any>("Svc").get() };
+  },
+
+  async blobCache() {
+    // Distinct text per test run so earlier scenarios' blobs cannot interfere.
+    const tag = String(Math.random());
+    const big = `export const filler = ${JSON.stringify(tag + "x".repeat(2000))};`;
+    const code = (): BrowserWorkerCode => ({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          import { filler } from "./big.js";
+          import conf from "./conf.json";
+          export class Svc extends WorkerEntrypoint { len() { return filler.length + conf.n; } }`,
+        "big.js": big,
+        "conf.json": { json: { n: 1 } },
+      },
+    });
+    setBlobCacheBudget(32 * 1024 * 1024);
+    const base = blobCacheStats();
+    const first = loader.load(code());
+    await first.whenReady();
+    const afterFirst = blobCacheStats();
+    const second = loader.load(code());
+    await second.whenReady();
+    const afterSecond = blobCacheStats();
+    const len = await second.getEntrypoint<any>("Svc").len();
+    first.terminate();
+    second.terminate();
+    const idleAfter = blobCacheStats();
+    // A third load hits the idle blobs again.
+    const third = loader.load(code());
+    await third.whenReady();
+    const afterThird = blobCacheStats();
+    third.terminate();
+    setBlobCacheBudget(0);
+    const evicted = blobCacheStats();
+    setBlobCacheBudget(32 * 1024 * 1024);
+    return {
+      createdFirst: afterFirst.created - base.created,
+      createdSecond: afterSecond.created - afterFirst.created,
+      createdThird: afterThird.created - idleAfter.created,
+      liveWhileShared: afterSecond.live - base.live,
+      liveBaseline: base.live,
+      idleAfter: idleAfter.idle,
+      liveAfterEvict: evicted.live,
+      idleAfterEvict: evicted.idle,
+      revokedByEvict: evicted.revoked - afterThird.revoked,
+      len,
+    };
+  },
+
+  async dataTransfer() {
+    const source = new Uint8Array([9, 8, 7]);
+    const loaded = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          import data from "./b.bin";
+          export class Svc extends WorkerEntrypoint { bytes() { return Array.from(new Uint8Array(data)); } }`,
+        "b.bin": { data: source },
+      },
+    });
+    const bytes = await loaded.getEntrypoint<any>("Svc").bytes();
+    return {
+      bytes: Array.from(bytes as number[]),
+      callerLength: source.byteLength,
+      bufferLength: source.buffer.byteLength,
+    };
+  },
+};
+
 declare global {
   interface Window {
-    __loaderTests: typeof scenarios;
+    __loaderTests: typeof scenarios & typeof scenarios2;
   }
 }
-window.__loaderTests = scenarios;
+window.__loaderTests = { ...scenarios, ...scenarios2 };
 const statusEl = document.getElementById("status");
 if (statusEl) statusEl.textContent = "ready";

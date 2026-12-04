@@ -2,23 +2,22 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// The worker-side runtime of the browser loader. The loader rewrites every `cloudflare:workers`
-// import to a blob: URL of this module (bundled to a string by the `?worker-text` build plugin).
-// Evaluating it blocks (top-level await) until the parent's init message arrives, then opens the
-// capnweb session, loads `env` and routes fetch, so user modules run only after all of that.
+// The worker-side runtime of the browser loader, bundled to a string by `?worker-text` and
+// imported as `cloudflare:workers`. The bootstrap (loader/bootstrap.ts) calls `__ksStart` before
+// it imports the main module, so user code runs after the session, `env` and lockdown exist.
 
 import { RpcSession, RpcTarget, type RpcStub } from "capnweb";
 import { PortTransport } from "../loader/port-transport.ts";
 import { resolveModuleName } from "../loader/resolve.ts";
 import type {
   BrowserExecutionContext,
+  KsControlMessage,
   KsInitMessage,
-  KsWorkerMessage,
 } from "../loader/protocol.ts";
 
 export { RpcTarget };
 
-const scope = globalThis as unknown as Record<string, any>;
+const scope: Record<string, any> = globalThis as typeof globalThis & Record<string, any>;
 
 /** Live `env` of this worker; filled before any user module evaluates. */
 export const env: Record<string, any> = {};
@@ -53,6 +52,23 @@ class IsolateAbortedError extends Error {
   }
 }
 
+// Set by __ksStart. The control port and importScripts are module-private: loaded code cannot
+// reach them, which is why readiness and abort travel there and not over Worker.postMessage.
+let init: KsInitMessage | undefined;
+let ctl: MessagePort | undefined;
+let nativeImportScripts: ((...urls: string[]) => void) | undefined;
+const nativeClose = scope.close as (() => void) | undefined;
+
+const startHeartbeat = function (intervalMs: number): void {
+  if (intervalMs > 0) setInterval(() => sendControl({ type: "hb" }), intervalMs);
+};
+
+const sendControl = function (message: KsControlMessage): void {
+  try {
+    ctl?.postMessage(message);
+  } catch {}
+};
+
 /**
  * Asks the parent to terminate this Worker, then stops local execution. workerd kills the
  * isolate without unwinding; a browser worker cannot, so the call throws to cut off sync code.
@@ -60,47 +76,30 @@ class IsolateAbortedError extends Error {
 export const abortIsolate = function (reason?: unknown): void {
   const text =
     reason instanceof Error ? reason.message : reason === undefined ? "" : String(reason);
-  const message: KsWorkerMessage = { type: "ks-abort", reason: text };
-  scope.postMessage(message);
+  sendControl({ type: "abort", reason: text });
   try {
-    scope.close();
+    nativeClose?.call(scope);
   } catch {}
   throw new IsolateAbortedError(text);
 };
-
-const init = await new Promise<KsInitMessage>((resolve) => {
-  scope.onmessage = (event: MessageEvent) => {
-    if (event.data && event.data.type === "ks-init") {
-      scope.onmessage = null;
-      resolve(event.data as KsInitMessage);
-    }
-  };
-});
 
 let resolveMain!: (ns: Record<string, unknown>) => void;
 const mainReady = new Promise<Record<string, unknown>>((resolve) => {
   resolveMain = resolve;
 });
 
-/** Called by the generated entry module once the main module has evaluated. */
-export const __ksBoot = function (mainNamespace: Record<string, unknown>): void {
-  resolveMain(mainNamespace);
-  const ready: KsWorkerMessage = { type: "ks-ready" };
-  scope.postMessage(ready);
-};
-
 export const __ksWasm = function (name: string): WebAssembly.Module {
-  return init.wasm[name]!;
+  return init!.wasm[name]!;
 };
 export const __ksData = function (name: string): ArrayBuffer {
-  return init.data[name]!;
+  return init!.data[name]!;
 };
 
-const moduleUrls = init.modules;
-const hasModule = (name: string): boolean => Object.prototype.hasOwnProperty.call(moduleUrls, name);
+const hasModule = (name: string): boolean =>
+  init !== undefined && Object.prototype.hasOwnProperty.call(init.modules, name);
 
 /** Runtime import(): resolves like a static import from `importer` against the module map. */
-export const __ksDI = function (importer: string) {
+export const __ksDI = function (importer: string): (spec: unknown) => Promise<unknown> {
   return function (spec: unknown): Promise<unknown> {
     const specifier = String(spec);
     if (specifier === "cloudflare:workers") return import(import.meta.url);
@@ -108,91 +107,223 @@ export const __ksDI = function (importer: string) {
     if (name === null) {
       return Promise.reject(new TypeError(`Module not found: ${specifier} (from ${importer})`));
     }
-    return import(/* @vite-ignore */ moduleUrls[name]!);
+    return import(/* @vite-ignore */ init!.modules[name]!);
   };
 };
 
-const blockedGlobals = [
+// The sloppy-mode factory of CJS module `name`: its body is a classic script run by importScripts
+// (so no `eval`, and a CSP without unsafe-eval is fine). The script hands the factory to a
+// one-shot global that exists only for that synchronous call.
+export const __ksCjs = function (name: string): (this: unknown, ...args: unknown[]) => unknown {
+  const url = init?.classic[name];
+  if (url === undefined || nativeImportScripts === undefined) {
+    throw new Error(`No classic script for CJS module "${name}"`);
+  }
+  let factory: unknown;
+  Object.defineProperty(scope, "__ksReg", {
+    value: (f: unknown) => void (factory = f),
+    configurable: true,
+    writable: true,
+  });
+  try {
+    nativeImportScripts.call(scope, url);
+  } finally {
+    delete scope.__ksReg;
+  }
+  if (typeof factory !== "function") throw new Error(`CJS module "${name}" did not register`);
+  return factory as (this: unknown, ...args: unknown[]) => unknown;
+};
+
+// Names where a browser worker differs from workerd and could reach the network or other
+// same-origin contexts. In a locked mode (globalOutbound set) they are erased outright, so
+// PageScript's own fakes (fake-indexeddb, BroadcastChannel, FontFace) install in their place.
+const networkBlockedGlobals = [
   "XMLHttpRequest",
   "WebSocket",
+  "WebSocketStream",
   "EventSource",
   "WebTransport",
-  "importScripts",
   "Worker",
   "SharedWorker",
+  // new FontFace(family, "url(...)").load() fetches.
+  "FontFace",
+  // Cross-context channels into the parent page (a blob worker has the page's origin).
+  "BroadcastChannel",
+  // Cache.add(url) fetches; indexedDB would share the page's persistent storage.
+  "caches",
+  "indexedDB",
 ];
 
-const blockNetwork = function (): void {
-  for (const name of blockedGlobals) {
+// Getter-only accessors whose native value leaks the host (blob origin, real user agent). They
+// are removed from the prototype, so no `getOwnPropertyDescriptor(proto, k).get.call(self)` or
+// `delete self[k]` brings the native one back.
+const hostLeakingAccessors = new Set(["location", "navigator"]);
+
+const protoHolders = function (name: string): object[] {
+  const holders: object[] = [];
+  let proto: object | null = Object.getPrototypeOf(scope);
+  while (proto && proto !== Object.prototype) {
+    if (Object.hasOwn(proto, name)) holders.push(proto);
+    proto = Object.getPrototypeOf(proto);
+  }
+  return holders;
+};
+
+// Removes `name` from every prototype in the global's chain (all are configurable per WebIDL);
+// a property that refuses deletion is neutered instead.
+const removeFromPrototypes = function (name: string): void {
+  for (const holder of protoHolders(name)) {
     try {
-      Object.defineProperty(scope, name, { value: undefined, configurable: true, writable: true });
+      if (Reflect.deleteProperty(holder, name)) continue;
+      Object.defineProperty(holder, name, { value: undefined, writable: false });
     } catch {}
+  }
+};
+
+const eraseEverywhere = function (name: string): void {
+  removeFromPrototypes(name);
+  try {
+    if (Reflect.deleteProperty(scope, name)) return;
+    Object.defineProperty(scope, name, { value: undefined, writable: true });
+  } catch {}
+};
+
+// Gives the global an own `name` holding `value` and removes every prototype copy, so the native
+// one is unreachable. With `lock` the own property cannot be deleted or redefined either.
+const replaceEverywhere = function (name: string, value: unknown, lock: boolean): void {
+  removeFromPrototypes(name);
+  try {
+    Object.defineProperty(scope, name, {
+      value,
+      writable: true,
+      configurable: !lock,
+      enumerable: false,
+    });
+  } catch {}
+};
+
+// Keeps an operation the page may still use (native mode's fetch) as an own property.
+const moveToOwn = function (name: string): void {
+  if (!Object.hasOwn(scope, name) && protoHolders(name).length > 0) {
+    replaceEverywhere(name, Reflect.get(scope, name), false);
+  } else {
+    removeFromPrototypes(name);
   }
 };
 
 // A browser worker's global inherits getter-only accessors (`location`, `navigator`, ...) that
 // workerd's global lacks, so page code assigning them would throw. Shadow each with a writable
-// own data property holding its current value.
+// own data property holding its current value; the host-leaking ones leave the prototype too.
+// `crypto` stays an inherited accessor, as in Chrome.
 const makeInheritedAccessorsWritable = function (): void {
   let proto: object | null = Object.getPrototypeOf(scope);
   while (proto && proto !== Object.prototype) {
     for (const key of Reflect.ownKeys(proto)) {
       const desc = Object.getOwnPropertyDescriptor(proto, key);
-      if (!desc?.get || desc.set || Object.hasOwn(scope, key)) continue;
+      if (!desc?.get || desc.set || key === "crypto") continue;
       try {
-        const value: unknown = Reflect.get(scope, key);
-        Object.defineProperty(scope, key, { value, writable: true, configurable: true });
+        if (!Object.hasOwn(scope, key)) {
+          const value: unknown = Reflect.get(scope, key);
+          Object.defineProperty(scope, key, { value, writable: true, configurable: true });
+        }
+        if (typeof key === "string" && hostLeakingAccessors.has(key))
+          Reflect.deleteProperty(proto, key);
       } catch {}
     }
     proto = Object.getPrototypeOf(proto);
   }
 };
 
+const STANDARD_HANDLERS = new Set([
+  "fetch",
+  "scheduled",
+  "queue",
+  "email",
+  "tail",
+  "trace",
+  "test",
+]);
+
 class WorkerMain extends RpcTarget {
   async getEntrypoint(name: string | undefined, props: unknown): Promise<RpcTarget> {
     const ns = await mainReady;
     const exportName = name ?? "default";
-    const Cls = ns[exportName];
-    if (typeof Cls !== "function") {
-      throw new TypeError(`Main module has no entrypoint class named "${exportName}"`);
+    const exported = ns[exportName];
+    if (typeof exported === "function") {
+      return makeDispatcher(exported as new (ctx: unknown, env: unknown) => object, props);
     }
-    return makeDispatcher(Cls as new (ctx: unknown, env: unknown) => object, props);
+    // `export default { fetch(request, env, ctx) {} }`: workerd's ExportedHandler form.
+    if (typeof exported === "object" && exported !== null)
+      return makeHandlerDispatcher(exported, props);
+    throw new TypeError(`Main module has no entrypoint class named "${exportName}"`);
   }
 }
 
-const methodNames = function (cls: { prototype: object }): string[] {
-  const names = new Set<string>();
+const memberNames = function (cls: { prototype: object }) {
+  const methods = new Set<string>();
+  const getters = new Set<string>();
   let proto: object | null = cls.prototype;
   while (proto && proto !== WorkerEntrypoint.prototype && proto !== Object.prototype) {
     for (const key of Object.getOwnPropertyNames(proto)) {
       if (key === "constructor") continue;
       const desc = Object.getOwnPropertyDescriptor(proto, key);
-      if (desc && typeof desc.value === "function") names.add(key);
+      if (!desc) continue;
+      if (typeof desc.value === "function") methods.add(key);
+      else if (desc.get) getters.add(key);
     }
     proto = Object.getPrototypeOf(proto);
   }
-  return [...names];
+  return { methods: [...methods], getters: [...getters] };
+};
+
+const makeContext = function (props: unknown): BrowserExecutionContext {
+  return { props, exports, waitUntil, passThroughOnException() {} };
 };
 
 // workerd constructs a fresh entrypoint instance for each RPC call; so does this dispatcher.
+// Getters are read on a fresh instance too, so `await stub.prop` works as in workerd.
 const makeDispatcher = function (
   Cls: new (ctx: unknown, env: unknown) => object,
   props: unknown,
 ): RpcTarget {
   class Dispatcher extends RpcTarget {}
-  for (const method of methodNames(Cls)) {
+  const { methods, getters } = memberNames(Cls);
+  for (const method of methods) {
     Object.defineProperty(Dispatcher.prototype, method, {
       configurable: true,
       writable: true,
       value: function (...args: unknown[]) {
-        const ctx: BrowserExecutionContext = {
-          props,
-          exports,
-          waitUntil,
-          passThroughOnException() {},
-        };
-        const instance = new Cls(ctx, env) as Record<string, (...a: unknown[]) => unknown>;
+        const instance = new Cls(makeContext(props), env) as Record<
+          string,
+          (...a: unknown[]) => unknown
+        >;
         return instance[method]!(...args);
+      },
+    });
+  }
+  for (const getter of getters) {
+    Object.defineProperty(Dispatcher.prototype, getter, {
+      configurable: true,
+      get() {
+        const instance = new Cls(makeContext(props), env) as Record<string, unknown>;
+        return instance[getter];
+      },
+    });
+  }
+  return new Dispatcher();
+};
+
+const makeHandlerDispatcher = function (handler: object, props: unknown): RpcTarget {
+  class Dispatcher extends RpcTarget {}
+  for (const key of Object.keys(handler)) {
+    const fn = (handler as Record<string, unknown>)[key];
+    if (typeof fn !== "function") continue;
+    Object.defineProperty(Dispatcher.prototype, key, {
+      configurable: true,
+      writable: true,
+      value: function (...args: unknown[]) {
+        if (STANDARD_HANDLERS.has(key)) args.push(env, makeContext(props));
+        return fn.apply(handler, args);
       },
     });
   }
@@ -201,24 +332,95 @@ const makeDispatcher = function (
 
 interface ParentApi {
   getEnv(): Promise<Record<string, unknown>>;
-  fetch(request: Request): Promise<Response>;
+  fetch(request: Request, id: number): Promise<Response>;
+  abortFetch(id: number): Promise<void>;
 }
 
-const transport = new PortTransport(init.port);
-const session = new RpcSession<any>(transport, new WorkerMain());
-const parent = session.getRemoteMain() as unknown as RpcStub<any> & ParentApi;
+const abortReason = function (signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+};
 
-Object.assign(env, await parent.getEnv());
-makeInheritedAccessorsWritable();
+const makeRoutedFetch = function (parent: ParentApi) {
+  let seq = 0;
+  return async function fetch(input: RequestInfo | URL, reqInit?: RequestInit): Promise<Response> {
+    const request = new Request(input, reqInit);
+    const signal = request.signal;
+    if (signal.aborted) throw abortReason(signal);
+    const id = ++seq;
+    const call = parent.fetch(request, id);
+    return await new Promise<Response>((resolve, reject) => {
+      const onAbort = () => {
+        // Reject locally at once, then tell the parent so it aborts the outbound request.
+        reject(abortReason(signal));
+        parent.abortFetch(id).then(
+          () => {},
+          () => {},
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      call.then(
+        (response) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(response);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+  };
+};
 
-if (init.outbound === "routed") {
-  scope.fetch = async function (input: RequestInfo | URL, reqInit?: RequestInit) {
-    return await parent.fetch(new Request(input, reqInit));
+/**
+ * Starts the shim: called once by the bootstrap with the init message and the real
+ * importScripts. Returns the function that publishes the main module namespace.
+ */
+export const __ksStart = async function (
+  message: KsInitMessage,
+  importScripts: (...urls: string[]) => void,
+): Promise<(ns: Record<string, unknown>) => void> {
+  if (init !== undefined) throw new Error("The shim is already started");
+  init = message;
+  ctl = message.ctl;
+  nativeImportScripts = importScripts;
+
+  // Everything below is synchronous and runs before any user module is imported.
+  // self.close() would end the worker without telling the parent, hanging every call.
+  const close = function close(): void {
+    sendControl({ type: "abort", reason: "self.close() was called" });
+    try {
+      nativeClose?.call(scope);
+    } catch {}
   };
-  blockNetwork();
-} else if (init.outbound === "blocked") {
-  scope.fetch = function () {
-    return Promise.reject(new TypeError("Network access is disabled (globalOutbound is null)"));
-  };
-  blockNetwork();
-}
+  replaceEverywhere("close", close, true);
+  eraseEverywhere("importScripts");
+  makeInheritedAccessorsWritable();
+
+  const transport = new PortTransport(message.port);
+  const session = new RpcSession<ParentApi>(transport, new WorkerMain());
+  const parent: RpcStub<ParentApi> = session.getRemoteMain();
+
+  // CSP for M4 (the loader's parent page applies it to the sandbox that hosts these workers):
+  //   default-src 'none'; script-src blob:; worker-src blob:
+  // plus 'wasm-unsafe-eval' only if the wasm modules need it. This lockdown is defence in depth.
+  // A native `(0, eval)('import("https://...")')` stays reachable: only that CSP stops it.
+  if (message.outbound === "native") {
+    moveToOwn("fetch");
+  } else {
+    for (const name of networkBlockedGlobals) eraseEverywhere(name);
+    const locked =
+      message.outbound === "routed"
+        ? makeRoutedFetch(parent)
+        : function fetch(): Promise<Response> {
+            return Promise.reject(
+              new TypeError("Network access is disabled (globalOutbound is null)"),
+            );
+          };
+    replaceEverywhere("fetch", locked, true);
+  }
+  startHeartbeat(message.heartbeatMs);
+
+  Object.assign(env, await parent.getEnv());
+  return resolveMain;
+};
