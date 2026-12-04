@@ -7,19 +7,19 @@
 // PORT+1, so tests can check cross-origin isolation. Every response is cross-origin isolated
 // (COOP/COEP) so SharedArrayBuffer and Atomics.wait are available to the harness.
 
-// Both serve the fetch proxy at /__ks_proxy, which refuses loopback and private targets unless
-// KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers, so a page on it
-// can only be read through the proxy.
+// Both serve the fetch proxy at /__ks_proxy: own origin only, no private targets unless
+// KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers. KS_BROWSER_PORT=0
+// picks free ports; a `[browser-harness] ready {...}` line then reports all three as JSON.
 
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { lookup } from "node:dns/promises";
 import { fileURLToPath } from "node:url";
 import { handleProxyRequest } from "../src/proxy/handler.ts";
 import { PROXY_PATH } from "../src/proxy/envelope.ts";
+import { createGuardedFetch } from "./guarded-fetch.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.KS_BROWSER_PORT || 4173);
@@ -73,9 +73,20 @@ function isolationHeaders(origin) {
   };
 }
 
+const guardedFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE });
+
 // Runs the proxy handler on a Node request and streams its response, ending the upstream fetch
 // when the client goes away.
-async function serveProxy(req, res, url) {
+async function serveProxy(req, res) {
+  // The proxy answers only a page on its own origin, under a host name that is its own; a
+  // DNS-rebound name or a foreign Host header is refused before the handler sees it.
+  const port = req.socket.localPort;
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!hosts.includes(String(req.headers.host))) {
+    res.writeHead(403).end("bad host");
+    return;
+  }
+  const url = new URL(req.url, `http://${req.headers.host}`);
   const gone = new AbortController();
   res.on("close", () => {
     if (!res.writableFinished) gone.abort(new Error("client closed"));
@@ -92,7 +103,11 @@ async function serveProxy(req, res, url) {
   });
   const response = await handleProxyRequest(request, {
     allowPrivate: ALLOW_PRIVATE,
-    resolve: async (host) => (await lookup(host, { all: true })).map((a) => a.address),
+    allowOrigin: hosts.map((host) => `http://${host}`),
+    // With private targets allowed, a test may point the proxy at its own origin on purpose.
+    ...(ALLOW_PRIVATE ? {} : { selfHost: req.headers.host }),
+    // The connection itself validates the address it dials; no separate resolve step.
+    fetch: guardedFetch,
   });
   res.writeHead(response.status, Object.fromEntries(response.headers));
   if (!response.body) {
@@ -100,6 +115,18 @@ async function serveProxy(req, res, url) {
     return;
   }
   await pipeline(Readable.fromWeb(response.body), res).catch(() => {});
+}
+
+// Resolves with the bound port once `server` listens; port 0 picks a free one.
+function listening(server, port, label) {
+  return new Promise((resolvePort, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      const bound = server.address().port;
+      console.log(`[browser-harness] ${label}http://127.0.0.1:${bound}/`);
+      resolvePort(bound);
+    });
+  });
 }
 
 function start(port, origin) {
@@ -118,7 +145,7 @@ function start(port, origin) {
     }
     if (url.pathname === PROXY_PATH) {
       try {
-        await serveProxy(req, res, url);
+        await serveProxy(req, res);
       } catch (error) {
         if (!res.headersSent) res.writeHead(500);
         res.end(String(error));
@@ -139,10 +166,7 @@ function start(port, origin) {
       res.writeHead(404, isolationHeaders(origin)).end(`not found: ${url.pathname}`);
     }
   });
-  server.listen(port, "127.0.0.1", () => {
-    console.log(`[browser-harness] ${origin} http://127.0.0.1:${port}/`);
-  });
-  return server;
+  return listening(server, port, `${origin} `);
 }
 
 const FIXTURES = join(ROOT, "test-fixtures");
@@ -171,6 +195,22 @@ function startFixtures(port) {
       );
       return;
     }
+    if (url.pathname === "/echo-body") {
+      // Reports the method, content type and body it received, for tests of request bodies.
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      res.writeHead(200, { ...base, "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          method: req.method,
+          contentType: req.headers["content-type"] ?? null,
+          body: body.toString("latin1"),
+          length: body.length,
+        }),
+      );
+      return;
+    }
     const file = join(
       FIXTURES,
       normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, ""),
@@ -187,11 +227,12 @@ function startFixtures(port) {
       res.writeHead(404, base).end(`not found: ${url.pathname}`);
     }
   });
-  server.listen(port, "127.0.0.1", () => {
-    console.log(`[browser-harness] fixtures http://127.0.0.1:${port}/`);
-  });
+  return listening(server, port, "fixtures ");
 }
 
-start(PORT, "host");
-start(PORT + 1, "sandbox");
-startFixtures(PORT + 2);
+const [host, sandbox, fixtures] = await Promise.all([
+  start(PORT, "host"),
+  start(PORT && PORT + 1, "sandbox"),
+  startFixtures(PORT && PORT + 2),
+]);
+console.log(`[browser-harness] ready ${JSON.stringify({ host, sandbox, fixtures })}`);
