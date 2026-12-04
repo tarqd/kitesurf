@@ -3,9 +3,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Serves the browser-port harness from two origins: the host on PORT and the page sandbox on
-// PORT+1, so tests can check cross-origin isolation. Every response is cross-origin isolated
-// (COOP/COEP) so SharedArrayBuffer and Atomics.wait are available to the harness.
+// Serves the browser-port harness from two sites: the host on http://127.0.0.1:PORT and the
+// isolate host on http://localhost:PORT+1 (another process, another storage partition).
+// Deployment needs a separate registrable domain; KS_ISOLATE_ORIGIN names it for harness pages.
+// Every response is cross-origin isolated (COOP/COEP), as a credentialless frame requires.
 
 // Both serve the fetch proxy at /__ks_proxy: own origin only, no private targets unless
 // KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers. KS_BROWSER_PORT=0
@@ -63,8 +64,13 @@ function resolvePath(urlPath) {
   return null;
 }
 
+// What every isolate-origin response carries unless it is the isolate host document itself: if
+// that origin ever serves something else into a frame, the document is inert.
+const INERT_CSP = "default-src 'none'";
+
 function isolationHeaders(origin) {
   return {
+    ...(origin === "sandbox" ? { "Content-Security-Policy": INERT_CSP } : {}),
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "cross-origin",
@@ -74,19 +80,36 @@ function isolationHeaders(origin) {
   };
 }
 
-// The isolate host document (harness/isolate-host.html) confines the page code it runs: 'none' for
-// everything but blob: scripts and workers, wasm compilation and its own bootstrap bundle, which
-// is allowed by SRI hash rather than 'self' so page code cannot import other sandbox-origin
-// files. connect-src falls back to 'none': no fetch, XHR, WebSocket or EventSource.
-const ISOLATE_HOST_PATH = "/isolate-host.html";
-const ISOLATE_HOST_BUNDLE = "/dist/isolate-host.js";
+// The isolate host document confines its page code: 'none' for all but blob: scripts and workers,
+// wasm, and its own bundle. connect-src falls back to 'none': no fetch, XHR, WebSocket or
+// EventSource. The bundle is inlined and allowed by the hash of those exact bytes, so the hash
+// cannot drift from the code a request serves and page code cannot import other origin files.
+const ISOLATE_HOST_FILE = resolvePath("/isolate-host.html");
+const ISOLATE_HOST_BUNDLE = resolvePath("/dist/isolate-host.js");
 async function isolateHostDocument(html) {
-  const bundle = await readFile(resolvePath(ISOLATE_HOST_BUNDLE));
+  const bundle = (await readFile(ISOLATE_HOST_BUNDLE, "utf8"))
+    // The HTML parser normalises newlines before the hash sees the text.
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\/\/# sourceMappingURL=.*$/gm, "")
+    // Nothing in an inline script may end it or open an HTML comment; \x3C is valid in a
+    // string, template and regular expression alike.
+    .replace(/<(\/script|!--)/gi, "\\x3C$1");
   const hash = `sha256-${createHash("sha256").update(bundle).digest("base64")}`;
   return {
-    body: html.toString().replace("@INTEGRITY@", hash),
+    body: html
+      .toString()
+      .replace(/<!-- @BUNDLE@.*?-->/, () => `<script type="module">${bundle}</script>`),
     csp: `default-src 'none'; script-src blob: '${hash}' 'wasm-unsafe-eval'; worker-src blob:`,
   };
+}
+
+// The origin harness pages embed the isolate host from: KS_ISOLATE_ORIGIN, else the other loopback
+// name than the one the page was reached by (127.0.0.1 and localhost are different sites).
+let sandboxPort = 0;
+function isolateOrigin(hostHeader) {
+  if (process.env.KS_ISOLATE_ORIGIN) return process.env.KS_ISOLATE_ORIGIN.replace(/\/$/, "");
+  const name = new URL(`http://${hostHeader}`).hostname === "localhost" ? "127.0.0.1" : "localhost";
+  return `http://${name}:${sandboxPort}`;
 }
 
 // Every request any of the three servers saw, newest last, for tests that must show a URL was
@@ -141,21 +164,34 @@ async function serveProxy(req, res) {
   await pipeline(Readable.fromWeb(response.body), res).catch(() => {});
 }
 
-// Resolves with the bound port once `server` listens; port 0 picks a free one.
-function listening(server, port, label) {
-  return new Promise((resolvePort, reject) => {
-    server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => {
-      const bound = server.address().port;
-      console.log(`[browser-harness] ${label}http://127.0.0.1:${bound}/`);
-      resolvePort(bound);
-    });
+// Resolves with the bound port once `handler` listens on 127.0.0.1 (port 0 picks a free one). The
+// same port is also bound on ::1, so a name that resolves to either loopback address works
+// (`localhost` is the isolate host's name).
+async function listening(handler, port, label) {
+  const options = { maxHeaderSize: 256 * 1024 };
+  const v4 = createServer(options, handler);
+  const bound = await new Promise((resolvePort, reject) => {
+    v4.once("error", reject);
+    v4.listen(port, "127.0.0.1", () => resolvePort(v4.address().port));
   });
+  const v6 = createServer(options, handler);
+  await new Promise((resolveV6) => {
+    v6.once("error", (error) => {
+      if (error.code !== "EAFNOSUPPORT" && error.code !== "EADDRNOTAVAIL") {
+        console.warn(`[browser-harness] ${label}not listening on [::1]:${bound}: ${error.code}`);
+      }
+      resolveV6();
+    });
+    v6.listen(bound, "::1", resolveV6);
+  });
+  console.log(`[browser-harness] ${label}http://127.0.0.1:${bound}/`);
+  return bound;
 }
 
 function start(port, origin) {
-  const server = createServer({ maxHeaderSize: 256 * 1024 }, async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host}`);
+  const handler = async (req, res) => {
+    // Not `new URL(req.url, base)`: that reads "//isolate-host.html" as a host name.
+    const url = new URL(`http://${req.headers.host}${req.url}`);
     if (url.pathname === "/__ks_requests") {
       res.writeHead(200, { ...isolationHeaders(origin), "Content-Type": MIME[".json"] });
       res.end(JSON.stringify(requestLog));
@@ -188,7 +224,12 @@ function start(port, origin) {
       if (!file) throw new Error("not found");
       let body = await readFile(file);
       let csp;
-      if (url.pathname === ISOLATE_HOST_PATH) ({ body, csp } = await isolateHostDocument(body));
+      // Decided by the file the path resolves to, not by the path: /%69solate-host.html and
+      // //isolate-host.html name the same file.
+      if (file === ISOLATE_HOST_FILE) ({ body, csp } = await isolateHostDocument(body));
+      else if (extname(file) === ".html" && body.includes("@KS_ISOLATE_ORIGIN@")) {
+        body = body.toString().replaceAll("@KS_ISOLATE_ORIGIN@", isolateOrigin(req.headers.host));
+      }
       res.writeHead(200, {
         ...isolationHeaders(origin),
         ...(csp ? { "Content-Security-Policy": csp } : {}),
@@ -198,8 +239,8 @@ function start(port, origin) {
     } catch {
       res.writeHead(404, isolationHeaders(origin)).end(`not found: ${url.pathname}`);
     }
-  });
-  return listening(server, port, `${origin} `);
+  };
+  return listening(handler, port, `${origin} `);
 }
 
 const FIXTURES = join(ROOT, "test-fixtures");
@@ -208,7 +249,7 @@ const escapeHtml = (text) => text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)
 // A cross-origin site with no CORS headers. /cookie-redirect sets two cookies and redirects to
 // /echo.html, which prints the Cookie and User-Agent headers it received.
 function startFixtures(port) {
-  const server = createServer(async (req, res) => {
+  const handler = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
     logRequest("fixtures", req);
     const base = { "Cache-Control": "no-store" };
@@ -260,8 +301,8 @@ function startFixtures(port) {
     } catch {
       res.writeHead(404, base).end(`not found: ${url.pathname}`);
     }
-  });
-  return listening(server, port, "fixtures ");
+  };
+  return listening(handler, port, "fixtures ");
 }
 
 const [host, sandbox, fixtures] = await Promise.all([
@@ -269,4 +310,5 @@ const [host, sandbox, fixtures] = await Promise.all([
   start(PORT && PORT + 1, "sandbox"),
   startFixtures(PORT && PORT + 2),
 ]);
+sandboxPort = sandbox;
 console.log(`[browser-harness] ready ${JSON.stringify({ host, sandbox, fixtures })}`);

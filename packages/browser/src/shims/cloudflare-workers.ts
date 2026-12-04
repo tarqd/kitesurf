@@ -159,6 +159,24 @@ const networkBlockedGlobals = [
 // `delete self[k]` brings the native one back.
 const hostLeakingAccessors = new Set(["location", "navigator"]);
 
+// WorkerNavigator members that reach state every worker of the isolate host's origin shares. The
+// frame has a real origin, so (unlike under an opaque one) all of them exist: a lock held by one
+// page is visible to another, and OPFS is one directory. Erased in the locked modes, with
+// indexedDB, caches and BroadcastChannel above.
+const sharedNavigatorState = ["locks", "storage", "serviceWorker"];
+
+const eraseSharedNavigatorState = function (): void {
+  const proto: object | null = Object.getPrototypeOf(Reflect.get(scope, "navigator"));
+  if (!proto) return;
+  for (const name of sharedNavigatorState) {
+    try {
+      if (!Reflect.deleteProperty(proto, name)) {
+        Object.defineProperty(proto, name, { value: undefined, writable: false });
+      }
+    } catch {}
+  }
+};
+
 const protoHolders = function (name: string): object[] {
   const holders: object[] = [];
   let proto: object | null = Object.getPrototypeOf(scope);
@@ -238,8 +256,10 @@ const makeInheritedAccessorsWritable = function (): void {
 // Under a CSP without 'unsafe-eval' Chromium throws its own wording, so it would not fall back.
 const CODEGEN_BLOCKED = "Code generation from strings disallowed for this context";
 
-// Where the sandbox CSP forbids V8 code generation, replaces eval and the Function constructors
-// with ones that throw workerd's error. Where code generation works, changes nothing.
+// Where the isolate host's CSP forbids V8 code generation, replaces eval and the Function
+// constructors with ones that throw workerd's error. Where code generation works, changes
+// nothing. The probe is itself a violation, so a blocked start logs one CSP error in the frame's
+// console; no API reports the policy without tripping it.
 const normalizeBlockedCodegen = function (): void {
   try {
     new Function("");
@@ -248,10 +268,16 @@ const normalizeBlockedCodegen = function (): void {
   const blocked = function (): never {
     throw new EvalError(CODEGEN_BLOCKED);
   };
-  const stubFor = function (proto: object): Function {
-    const stub = function (): never {
+  // The stubs carry the natives' names and lengths, which scripts read to tell them apart.
+  const named = function <T extends object>(fn: T, name: string): T {
+    Object.defineProperty(fn, "name", { value: name, configurable: true });
+    Object.defineProperty(fn, "length", { value: 1, configurable: true });
+    return fn;
+  };
+  const stubFor = function (proto: object, name: string): Function {
+    const stub = named(function (): never {
       return blocked();
-    };
+    }, name);
     Object.defineProperty(stub, "prototype", { value: proto });
     Object.defineProperty(proto, "constructor", {
       value: stub,
@@ -266,19 +292,25 @@ const normalizeBlockedCodegen = function (): void {
     Object.getPrototypeOf(function* () {}),
     Object.getPrototypeOf(async function* () {}),
   ];
-  const stubs = functionProtos.map(stubFor);
+  const stubs = functionProtos.map((proto, index) =>
+    stubFor(
+      proto,
+      ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][index]!,
+    ),
+  );
   Object.defineProperty(scope, "Function", { value: stubs[0], writable: true, configurable: true });
   Object.defineProperty(scope, "eval", {
-    value: function (source: unknown): unknown {
+    value: named(function (source: unknown): unknown {
       return typeof source === "string" ? blocked() : source;
-    },
+    }, "eval"),
     writable: true,
     configurable: true,
   });
 };
 
-// A worker with an opaque origin (the sandboxed isolate host) is not a secure context, so it
-// lacks crypto.randomUUID and crypto.subtle. randomUUID has a faithful fallback; subtle has none.
+// A worker that is not a secure context lacks crypto.randomUUID and crypto.subtle. The isolate
+// host's frame is one (https, or localhost in development), so this only backs up a loader used
+// from an insecure page; randomUUID has a faithful fallback, subtle has none.
 const polyfillRandomUUID = function (): void {
   if (typeof crypto.randomUUID === "function") return;
   Object.defineProperty(Object.getPrototypeOf(crypto), "randomUUID", {
@@ -463,12 +495,13 @@ export const __ksStart = async function (
   const session = new RpcSession<ParentApi>(transport, new WorkerMain());
   const parent: RpcStub<ParentApi> = session.getRemoteMain();
 
-  // The isolate host iframe's CSP (see scripts/serve.mjs) is the real boundary: a native
+  // The isolate host document's CSP (see scripts/serve.mjs) is the real boundary: a native
   // `(0, eval)('import("https://...")')` is reachable without it. This lockdown backs it up.
   if (message.outbound === "native") {
     moveToOwn("fetch");
   } else {
     for (const name of networkBlockedGlobals) eraseEverywhere(name);
+    eraseSharedNavigatorState();
     const locked =
       message.outbound === "routed"
         ? makeRoutedFetch(parent)

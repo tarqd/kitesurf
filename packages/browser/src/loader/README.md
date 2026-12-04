@@ -28,13 +28,15 @@ worker calls `abortIsolate()` or `self.close()`, or when the handle is garbage c
 
 With `globalOutbound` set (a fetcher or `null`) the shim redefines `fetch` and the other network
 globals on the global and on `WorkerGlobalScope.prototype`. That is defence in depth: the real
-boundary is the CSP the sandboxed iframe applies in M4,
-`default-src 'none'; script-src blob:; worker-src blob:`, plus `'wasm-unsafe-eval'` only if the
-wasm modules need it. Not covered by the lockdown, so CSP-only: `navigator.storage` (OPFS),
-`navigator.locks`, and a native `import()` of a URL in code the lexer could not rewrite.
+boundary is the CSP the isolate host document applies (a credentialless iframe on another site,
+`src/isolate-host`),
+`default-src 'none'; script-src blob: 'sha256-…' 'wasm-unsafe-eval'; worker-src blob:`. The shim also
+erases the same-origin state workers of that frame would share (`indexedDB`, `caches`,
+`BroadcastChannel`, `navigator.locks`, `navigator.storage`) in the locked modes. Not covered by the
+lockdown, so CSP-only: a native `import()` of a URL in code the lexer could not rewrite.
 
 ## Out of scope
 
 - Circular imports: blob URLs embed their dependencies' URLs, so a cycle needs stable per-load
   URLs. `transform.ts` reports them as an error.
-- The sandboxed iframe and the CSP itself.
+- The isolate host iframe and the CSP itself (`src/isolate-host`).
