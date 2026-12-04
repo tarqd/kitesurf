@@ -12,6 +12,8 @@ import { createProxyOutbound, installUnguardedRequest } from "../proxy/client.ts
 export interface EngineHostOptions {
   /** Base URL of the fetch proxy. Unset, the engine's egress is the worker's own `fetch`. */
   proxyUrl?: string;
+  /** Bearer token for a proxy that requires one. */
+  proxyToken?: string;
   /** Lets page-chosen requests reach loopback and private addresses; for local fixtures. */
   allowPrivateNetwork?: boolean;
 }
@@ -30,7 +32,9 @@ export function startEngineHost(
   if (proxyUrl) installUnguardedRequest();
   const { session } = createTransportSession(messagePortTransport(port), env, ctx, {
     url: "https://kitesurf.invalid/devtools/browser",
-    ...(proxyUrl ? { host: { egress: () => createProxyOutbound({ proxyUrl }) } } : {}),
+    ...(proxyUrl
+      ? { host: { egress: () => createProxyOutbound({ proxyUrl, token: options.proxyToken }) } }
+      : {}),
   });
   return session;
 }
