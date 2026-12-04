@@ -7,6 +7,9 @@
 import { createTransportSession, type BrowserSession } from "../../../engine/src/cdp/connection.ts";
 import { createEngineContext, createEngineEnv, installEngineExports } from "./env.ts";
 import { messagePortTransport } from "./message-port-transport.ts";
+import { BrowserWorkerLoader } from "browser-worker-loader";
+import { createRemoteSpawner } from "../isolate-host/client.ts";
+import { cast } from "./env-base.ts";
 import { createProxyOutbound, installUnguardedRequest } from "../proxy/client.ts";
 
 export interface EngineHostOptions {
@@ -16,6 +19,28 @@ export interface EngineHostOptions {
   proxyToken?: string;
   /** Lets page-chosen requests reach loopback and private addresses; for local fixtures. */
   allowPrivateNetwork?: boolean;
+  /**
+   * A port to the isolate host iframe (src/isolate-host): isolates are created there, under
+   * its CSP. Page `eval` then runs on boa, as on Workers, since the CSP forbids V8 eval.
+   */
+  isolatePort?: MessagePort;
+}
+
+// scripts' wasm banner (esbuild-options.mjs) keeps each compiled module in this global slot.
+const WASM_SLOT = "__ksCompiledWasm";
+
+/** Names the bundle's compiled wasm modules so the iframe can fetch and compile its own. */
+function bundleWasm() {
+  const slot = (): Record<string, WebAssembly.Module> => Reflect.get(globalThis, WASM_SLOT) ?? {};
+  return {
+    keyOf: (module: WebAssembly.Module) =>
+      Object.entries(slot()).find(([, known]) => known === module)?.[0],
+    load: async (key: string) => {
+      const response = await fetch(new URL(key, import.meta.url));
+      if (!response.ok) throw new Error(`${key}: HTTP ${response.status}`);
+      return await response.arrayBuffer();
+    },
+  };
 }
 
 export function startEngineHost(
@@ -24,6 +49,12 @@ export function startEngineHost(
 ): BrowserSession {
   const env = createEngineEnv({ allowPrivateNetwork: options.allowPrivateNetwork });
   const ctx = createEngineContext();
+  if (options.isolatePort) {
+    const spawner = createRemoteSpawner(options.isolatePort, { wasm: bundleWasm() });
+    env.LOADER = cast<WorkerLoader>(new BrowserWorkerLoader({ spawner }));
+    // V8 eval is blocked in the iframe, so the page's native-eval-first paths would only fail.
+    env.KITESURF_NATIVE_EVAL = "";
+  }
   installEngineExports(ctx, env);
   const { proxyUrl } = options;
   // `host.egress` runs after the engine's own policy (cookies, CORS, Fetch Metadata, private

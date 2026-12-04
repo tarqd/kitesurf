@@ -1,0 +1,80 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// Host page for tests/m4-isolation.spec.ts: embeds the isolate host iframe, runs the engine
+// worker against it (`window.cdp`, as in m1.html) and exposes a loader on the same iframe
+// (`window.__m4.run`) for raw escape attempts.
+
+import { BrowserWorkerLoader } from "../loader/index.ts";
+import { createRemoteSpawner } from "../isolate-host/client.ts";
+import { mountIsolateFrame } from "../isolate-host/frame.ts";
+
+interface CdpMessage {
+  id?: number;
+}
+
+const sandbox = `${location.protocol}//${location.hostname}:${Number(location.port) + 1}`;
+const frame = mountIsolateFrame(`${sandbox}/isolate-host.html`);
+
+const engine = new Worker("/dist/engine-m4.js", { type: "module" });
+const channel = new MessageChannel();
+const pending = new Map<number, (message: unknown) => void>();
+const events: unknown[] = [];
+const workerErrors: string[] = [];
+let nextId = 1;
+engine.addEventListener("error", (event) => workerErrors.push(event.message));
+channel.port1.onmessage = (event) => {
+  if (typeof event.data !== "string") return;
+  const message: CdpMessage = JSON.parse(event.data);
+  const resolve = message.id === undefined ? undefined : pending.get(message.id);
+  if (message.id !== undefined && resolve) {
+    resolve(message);
+    pending.delete(message.id);
+  } else events.push(message);
+};
+Reflect.set(window, "cdp", {
+  events,
+  workerErrors,
+  send(method: string, params?: object, sessionId?: string) {
+    const id = nextId++;
+    return new Promise((resolve) => {
+      pending.set(id, resolve);
+      channel.port1.postMessage(JSON.stringify({ id, method, params, sessionId }));
+    });
+  },
+});
+engine.addEventListener("message", function onReady(event) {
+  if (event.data?.type !== "ready") return;
+  engine.removeEventListener("message", onReady);
+  engine.postMessage({ type: "connect" }, [channel.port2, frame.openPort()]);
+  document.getElementById("status")!.textContent = "connected";
+});
+
+// A second client of the same iframe, on this thread: `run` loads a worker with `body` as an
+// async method and returns what it resolves to. `lockdown` selects the shim's globalOutbound
+// mode; without it the CSP alone confines the worker.
+const loader = new BrowserWorkerLoader({ spawner: createRemoteSpawner(frame.openPort()) });
+Reflect.set(window, "__m4", {
+  origin: sandbox,
+  async run(body: string, arg: unknown, lockdown = false): Promise<unknown> {
+    const worker = loader.load({
+      mainModule: "main.js",
+      modules: {
+        "main.js": `import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Svc extends WorkerEntrypoint { async run(arg) { ${body} } }`,
+      },
+      ...(lockdown ? { globalOutbound: null } : {}),
+    });
+    const entry = worker.getEntrypoint<{
+      run(arg: unknown): Promise<unknown>;
+      [Symbol.dispose](): void;
+    }>("Svc");
+    try {
+      return await entry.run(arg);
+    } finally {
+      entry[Symbol.dispose]();
+      worker.terminate();
+    }
+  },
+});
