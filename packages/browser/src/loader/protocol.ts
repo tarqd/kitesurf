@@ -72,3 +72,20 @@ export interface BrowserWorkerCode {
   tails?: unknown[];
   limits?: { cpuMs?: number; subRequests?: number };
 }
+
+/** What a spawner needs to start one loaded worker; `code.env` and `globalOutbound` stay behind. */
+export interface SpawnArgs {
+  code: BrowserWorkerCode;
+  name: string;
+  /** The capnweb session port, which the worker takes by transfer. */
+  port: MessagePort;
+  outbound: KsInitMessage["outbound"];
+  heartbeatMs: number;
+  /** Aborted when the worker is terminated: stop it and release everything it holds. */
+  signal: AbortSignal;
+  /** Reports an uncaught error (or a failed start) of the worker. */
+  onError(text: string): void;
+}
+
+/** Starts a worker for BrowserWorkerLoader; resolves with the control port (see KsInitMessage). */
+export type WorkerSpawner = (args: SpawnArgs) => Promise<MessagePort>;

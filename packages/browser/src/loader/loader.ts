@@ -10,12 +10,14 @@ import { RpcSession, RpcTarget } from "capnweb";
 import shimSource from "../shims/cloudflare-workers.ts?worker-text";
 import { PortTransport } from "./port-transport.ts";
 import { BOOTSTRAP_SOURCE } from "./bootstrap.ts";
-import { prepareModules, type PreparedModules } from "./transform.ts";
+import { prepareModules } from "./transform.ts";
 import type {
   BrowserOutbound,
   BrowserWorkerCode,
   KsControlMessage,
   KsInitMessage,
+  SpawnArgs,
+  WorkerSpawner,
 } from "./protocol.ts";
 
 export { RpcTarget };
@@ -94,14 +96,66 @@ export interface EntrypointOptions {
   props?: unknown;
 }
 
+// The default spawner: prepares the modules and starts the Worker in this realm. The iframe
+// isolate host (src/isolate-host) runs it for the engine, so the blob URLs and the Worker
+// belong to the realm whose CSP confines the page. Aborting `signal` ends the Worker.
+export const spawnLocalWorker: WorkerSpawner = async function (args: SpawnArgs) {
+  const { code, name, port, signal } = args;
+  const prepared = await prepareModules(code, getShimUrl());
+  if (signal.aborted) {
+    prepared.revoke();
+    throw signal.reason;
+  }
+  let worker: Worker;
+  try {
+    worker = new Worker(getBootstrapUrl(), { name });
+  } catch (error) {
+    prepared.revoke();
+    throw error;
+  }
+  signal.addEventListener(
+    "abort",
+    () => {
+      worker.terminate();
+      prepared.revoke();
+    },
+    { once: true },
+  );
+  // Raw worker messages are ignored: loaded code can post anything. Only `ctl` counts.
+  worker.onerror = (event: ErrorEvent) => {
+    event.preventDefault();
+    args.onError(event.message || "uncaught error");
+  };
+  const control = new MessageChannel();
+  // The worker's network mode. CSP is the real boundary (the isolate host's iframe applies
+  // it); the shim's lockdown, selected by `outbound`, is defence in depth.
+  const init: KsInitMessage = {
+    type: "ks-init",
+    port,
+    ctl: control.port2,
+    shimUrl: getShimUrl(),
+    mainUrl: prepared.mainUrl,
+    modules: prepared.modules,
+    classic: prepared.classic,
+    wasm: prepared.wasm,
+    data: prepared.data,
+    outbound: args.outbound,
+    heartbeatMs: args.heartbeatMs,
+  };
+  // The data buffers are private copies, so they move instead of being copied again.
+  worker.postMessage(init, [port, control.port2, ...Object.values(prepared.data)]);
+  return control.port1;
+};
+
 // Everything about one loaded worker except the caller's handle. The registry keeps this alive
 // after the handle is garbage collected, which is how an unreachable worker gets terminated.
 class LoadedCore {
   readonly transport: PortTransport;
   readonly main: WorkerMainApi;
   readonly name: string;
-  worker: Worker | null = null;
-  prepared: PreparedModules | null = null;
+  readonly #spawner: WorkerSpawner;
+  // Aborting it is how a spawner learns to stop this worker and release what it holds.
+  readonly #abort = new AbortController();
   terminated: Error | null = null;
   ready = false;
   ctl: MessagePort | null = null;
@@ -109,8 +163,9 @@ class LoadedCore {
   heartbeat: ReturnType<typeof setInterval> | null = null;
   readonly waiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
 
-  constructor(code: BrowserWorkerCode, name: string) {
+  constructor(code: BrowserWorkerCode, name: string, spawner: WorkerSpawner) {
     this.name = name;
+    this.#spawner = spawner;
     const channel = new MessageChannel();
     this.transport = new PortTransport(channel.port1);
     const outbound = code.globalOutbound;
@@ -126,17 +181,21 @@ class LoadedCore {
   ): Promise<void> {
     const heartbeatMs = code.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     try {
-      const prepared = await prepareModules(code, getShimUrl());
+      const ctl = await this.#spawner({
+        code,
+        name: this.name,
+        port,
+        outbound: outbound === undefined ? "native" : outbound === null ? "blocked" : "routed",
+        heartbeatMs,
+        signal: this.#abort.signal,
+        onError: (text) => this.onWorkerError(text),
+      });
       if (this.terminated) {
-        prepared.revoke();
+        ctl.close();
         return;
       }
-      this.prepared = prepared;
-      const control = new MessageChannel();
-      this.ctl = control.port1;
-      control.port1.onmessage = (event: MessageEvent) => this.onControl(event.data);
-      const worker = new Worker(getBootstrapUrl(), { name: this.name });
-      this.worker = worker;
+      this.ctl = ctl;
+      ctl.onmessage = (event: MessageEvent) => this.onControl(event.data);
       // A worker that dies without saying so (a crash) stops beating; its calls then fail.
       this.lastBeat = performance.now();
       this.heartbeat = setInterval(() => {
@@ -144,35 +203,15 @@ class LoadedCore {
           this.terminate(undefined, new Error(`Worker "${this.name}" stopped responding`));
         }
       }, heartbeatMs);
-      // Raw worker messages are ignored: loaded code can post anything. Only `ctl` counts.
-      worker.onerror = (event: ErrorEvent) => {
-        event.preventDefault();
-        const text = event.message || "uncaught error";
-        // After boot an uncaught error is only logged, like workerd; before it the load failed.
-        if (this.ready) console.error(`[loader:${this.name}] uncaught: ${text}`);
-        else this.terminate(undefined, new Error(`Worker "${this.name}" failed to start: ${text}`));
-      };
-      // The worker's network mode. CSP for M4 (the sandbox page applies it, this is only a
-      // backstop): default-src 'none'; script-src blob:; worker-src blob:, plus
-      // 'wasm-unsafe-eval' only if needed. The shim's lockdown is defence in depth.
-      const init: KsInitMessage = {
-        type: "ks-init",
-        port,
-        ctl: control.port2,
-        shimUrl: getShimUrl(),
-        mainUrl: prepared.mainUrl,
-        modules: prepared.modules,
-        classic: prepared.classic,
-        wasm: prepared.wasm,
-        data: prepared.data,
-        outbound: outbound === undefined ? "native" : outbound === null ? "blocked" : "routed",
-        heartbeatMs,
-      };
-      // The data buffers are private copies, so they move instead of being copied again.
-      worker.postMessage(init, [port, control.port2, ...Object.values(prepared.data)]);
     } catch (error) {
       this.terminate(undefined, error instanceof Error ? error : new Error(String(error)));
     }
+  }
+
+  onWorkerError(text: string): void {
+    // After boot an uncaught error is only logged, like workerd; before it the load failed.
+    if (this.ready) console.error(`[loader:${this.name}] uncaught: ${text}`);
+    else this.terminate(undefined, new Error(`Worker "${this.name}" failed to start: ${text}`));
   }
 
   onControl(data: unknown): void {
@@ -205,12 +244,10 @@ class LoadedCore {
       : new Error(`${base.message}. ${GONE_TEXT}`, { cause: base });
     this.terminated = failure;
     if (this.heartbeat !== null) clearInterval(this.heartbeat);
-    this.worker?.terminate();
+    this.#abort.abort(failure);
     this.transport.fail(failure);
     if (this.ctl) this.ctl.onmessage = null;
     this.ctl?.close();
-    this.prepared?.revoke();
-    this.prepared = null;
     for (const waiter of this.waiters.splice(0)) waiter.reject(failure);
   }
 }
@@ -252,8 +289,8 @@ const wrapEntrypoint = function (owner: BrowserLoadedWorker, stub: any): object 
 export class BrowserLoadedWorker {
   readonly #core: LoadedCore;
 
-  constructor(code: BrowserWorkerCode, name: string) {
-    this.#core = new LoadedCore(code, name);
+  constructor(code: BrowserWorkerCode, name: string, spawner: WorkerSpawner) {
+    this.#core = new LoadedCore(code, name, spawner);
     finalizer.register(this, this.#core, this);
   }
 
@@ -286,10 +323,16 @@ export class BrowserLoadedWorker {
 /** `env.LOADER` for the browser. */
 export class BrowserWorkerLoader {
   readonly #named = new Map<string, BrowserLoadedWorker>();
+  readonly #spawner: WorkerSpawner;
   #counter = 0;
 
+  /** `spawner` decides where the Worker runs; by default it is created in this realm. */
+  constructor(options: { spawner?: WorkerSpawner } = {}) {
+    this.#spawner = options.spawner ?? spawnLocalWorker;
+  }
+
   load(code: BrowserWorkerCode): BrowserLoadedWorker {
-    return new BrowserLoadedWorker(code, `ks-worker-${++this.#counter}`);
+    return new BrowserLoadedWorker(code, `ks-worker-${++this.#counter}`, this.#spawner);
   }
 
   get(
@@ -303,7 +346,7 @@ export class BrowserWorkerLoader {
     if (code instanceof Promise) {
       throw new TypeError("BrowserWorkerLoader.get supports only a synchronous getCode callback");
     }
-    const worker = new BrowserLoadedWorker(code, name);
+    const worker = new BrowserLoadedWorker(code, name, this.#spawner);
     this.#named.set(name, worker);
     return worker;
   }

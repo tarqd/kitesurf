@@ -7,6 +7,8 @@
 // aliases the specifier to the real module. The shapes mirror BrowserWorkerCode and
 // BrowserLoadedWorker; tests/loader-types.typecheck.ts keeps them assignable.
 
+import type { WorkerSpawner } from "../loader/protocol.ts";
+
 type TwinModuleSource =
   | string
   | { js: string }
@@ -37,5 +39,6 @@ export interface TwinLoadedWorker {
 }
 
 export declare class BrowserWorkerLoader {
+  constructor(options?: { spawner?: WorkerSpawner });
   load(code: TwinWorkerCode): TwinLoadedWorker;
 }
