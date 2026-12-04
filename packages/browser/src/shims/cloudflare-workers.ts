@@ -234,6 +234,66 @@ const makeInheritedAccessorsWritable = function (): void {
   }
 };
 
+// PageScript falls back to boa when native eval throws workerd's EvalError, matching this text.
+// Under a CSP without 'unsafe-eval' Chromium throws its own wording, so it would not fall back.
+const CODEGEN_BLOCKED = "Code generation from strings disallowed for this context";
+
+// Where the sandbox CSP forbids V8 code generation, replaces eval and the Function constructors
+// with ones that throw workerd's error. Where code generation works, changes nothing.
+const normalizeBlockedCodegen = function (): void {
+  try {
+    new Function("");
+    return;
+  } catch {}
+  const blocked = function (): never {
+    throw new EvalError(CODEGEN_BLOCKED);
+  };
+  const stubFor = function (proto: object): Function {
+    const stub = function (): never {
+      return blocked();
+    };
+    Object.defineProperty(stub, "prototype", { value: proto });
+    Object.defineProperty(proto, "constructor", {
+      value: stub,
+      writable: true,
+      configurable: true,
+    });
+    return stub;
+  };
+  const functionProtos = [
+    Function.prototype,
+    Object.getPrototypeOf(async function () {}),
+    Object.getPrototypeOf(function* () {}),
+    Object.getPrototypeOf(async function* () {}),
+  ];
+  const stubs = functionProtos.map(stubFor);
+  Object.defineProperty(scope, "Function", { value: stubs[0], writable: true, configurable: true });
+  Object.defineProperty(scope, "eval", {
+    value: function (source: unknown): unknown {
+      return typeof source === "string" ? blocked() : source;
+    },
+    writable: true,
+    configurable: true,
+  });
+};
+
+// A worker with an opaque origin (the sandboxed isolate host) is not a secure context, so it
+// lacks crypto.randomUUID and crypto.subtle. randomUUID has a faithful fallback; subtle has none.
+const polyfillRandomUUID = function (): void {
+  if (typeof crypto.randomUUID === "function") return;
+  Object.defineProperty(Object.getPrototypeOf(crypto), "randomUUID", {
+    configurable: true,
+    writable: true,
+    value: function randomUUID(): string {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+      bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    },
+  });
+};
+
 const STANDARD_HANDLERS = new Set([
   "fetch",
   "scheduled",
@@ -396,15 +456,15 @@ export const __ksStart = async function (
   replaceEverywhere("close", close, true);
   eraseEverywhere("importScripts");
   makeInheritedAccessorsWritable();
+  normalizeBlockedCodegen();
+  polyfillRandomUUID();
 
   const transport = new PortTransport(message.port);
   const session = new RpcSession<ParentApi>(transport, new WorkerMain());
   const parent: RpcStub<ParentApi> = session.getRemoteMain();
 
-  // CSP for M4 (the loader's parent page applies it to the sandbox that hosts these workers):
-  //   default-src 'none'; script-src blob:; worker-src blob:
-  // plus 'wasm-unsafe-eval' only if the wasm modules need it. This lockdown is defence in depth.
-  // A native `(0, eval)('import("https://...")')` stays reachable: only that CSP stops it.
+  // The isolate host iframe's CSP (see scripts/serve.mjs) is the real boundary: a native
+  // `(0, eval)('import("https://...")')` is reachable without it. This lockdown backs it up.
   if (message.outbound === "native") {
     moveToOwn("fetch");
   } else {
