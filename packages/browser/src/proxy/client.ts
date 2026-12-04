@@ -16,6 +16,8 @@ const DEFAULT_HEADERS_TIMEOUT_MS = 45_000;
 export interface ProxyOutboundOptions {
   /** The proxy base URL; requests go to `<proxyUrl>/__ks_proxy`. */
   proxyUrl: string;
+  /** Bearer token for a proxy that requires one (`PROXY_TOKEN` on the Worker). */
+  token?: string;
   /** Time to the proxy's response headers. */
   headersTimeoutMs?: number;
   /** The browser fetch, for tests. */
@@ -42,29 +44,54 @@ function own(target: object, headers: Headers): void {
   });
 }
 
+// A browser throws for a stream body unless `duplex` is "half".
+function withDuplex(init?: RequestInit): RequestInit | undefined {
+  if (!init || !(init.body instanceof ReadableStream) || "duplex" in init) return init;
+  return { ...init, duplex: "half" } as RequestInit;
+}
+
 /** A `Request` that keeps every header the caller sets, forbidden ones included. */
 export class UnguardedRequest extends NativeRequest {
   constructor(input: RequestInfo | URL, init?: RequestInit) {
-    const headers = headersOf(input, init);
-    super(input, init);
+    const requested = headersOf(input, init);
+    super(input, withDuplex(init));
+    // Start from the native headers so the automatic `content-type` of a string, form, search
+    // params or blob body stays, then add only the names the guard dropped.
+    const native = super.headers;
+    const headers = new Headers(native);
+    requested.forEach((value, name) => {
+      if (!native.has(name)) headers.append(name, value);
+    });
     own(this, headers);
   }
 
+  // The clone keeps the referrer, referrer policy, signal and body of the original, which a
+  // non-empty init would reset; only its headers are swapped for the unguarded set.
   override clone(): Request {
-    return new UnguardedRequest(super.clone(), { headers: new Headers(this.headers) });
+    const copy = super.clone();
+    own(copy, new Headers(this.headers));
+    Object.setPrototypeOf(copy, UnguardedRequest.prototype);
+    return copy;
   }
 }
 
-/** A `Response` that keeps `set-cookie`, as workerd does. */
+/** A `Response` that keeps `set-cookie`, as workerd does, and reports its target URL. */
 export class UnguardedResponse extends NativeResponse {
-  constructor(body: BodyInit | null, init: ResponseInit, headers: Headers) {
-    super(body, { status: init.status, statusText: init.statusText });
+  constructor(body: BodyInit | null, init: ResponseInit, headers: Headers, url = "") {
+    // The content type goes to the native response so `blob().type` follows the header.
+    const contentType = headers.get("content-type");
+    super(body, {
+      status: init.status,
+      statusText: init.statusText,
+      ...(contentType === null ? {} : { headers: { "content-type": contentType } }),
+    });
     own(this, headers);
+    Object.defineProperty(this, "url", { value: url, enumerable: true, configurable: true });
   }
 
   override clone(): Response {
     const copy = super.clone();
-    return new UnguardedResponse(copy.body, copy, new Headers(this.headers));
+    return new UnguardedResponse(copy.body, copy, new Headers(this.headers), this.url);
   }
 }
 
@@ -106,14 +133,22 @@ export function createProxyOutbound(options: ProxyOutboundOptions): ExternalOutb
           : deadline.signal;
       try {
         const wrapped = await wrapRequest(options.proxyUrl, request, signal);
+        if (options.token)
+          (wrapped.init.headers as Headers).set("authorization", `Bearer ${options.token}`);
         const response = unwrapResponse(await send(wrapped.url, wrapped.init));
         const body = isNullBodyStatus(response.status) ? null : response.body;
         if (body === null) void response.body?.cancel().catch(() => {});
-        return new UnguardedResponse(
-          body,
-          { status: response.status, statusText: response.statusText },
-          pairsToHeaders(response.headers),
-        );
+        try {
+          return new UnguardedResponse(
+            body,
+            { status: response.status, statusText: response.statusText },
+            pairsToHeaders(response.headers),
+            request.url,
+          );
+        } catch (error) {
+          void body?.cancel().catch(() => {});
+          throw error;
+        }
       } finally {
         clearTimeout(timer);
       }
