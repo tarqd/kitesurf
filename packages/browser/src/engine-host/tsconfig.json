@@ -1,6 +1,9 @@
 {
   "extends": "../../../engine/tsconfig.json",
-  "compilerOptions": { "types": ["@types/node"] },
+  "compilerOptions": {
+    "types": ["@types/node"],
+    "paths": { "browser-worker-loader": ["./loader-types.ts"] }
+  },
   "include": [
     "./**/*.ts",
     "../entries/engine-*.ts",

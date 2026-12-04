@@ -35,7 +35,9 @@ function engineHostPlugin() {
       b.onResolve({ filter: /^node:async_hooks$/ }, () => ({ path: stub("async-hooks.ts") }));
       // The wasm-bindgen package: real once core/pkg is staged by the wasm build.
       b.onResolve({ filter: /^kitesurf-core$/ }, () =>
-        REAL_WASM && built("core/pkg/kitesurf_core.glue.js") ? undefined : { path: stub("core-missing.ts") },
+        REAL_WASM && built("core/pkg/kitesurf_core.glue.js")
+          ? undefined
+          : { path: stub("core-missing.ts") },
       );
       b.onResolve({ filter: /^@kitesurf\/worker-script$/ }, () =>
         built("worker-script/dist/index.js") ? undefined : { path: stub("empty-text.ts") },
