@@ -101,7 +101,7 @@ export interface EntrypointOptions {
 // belong to the realm whose CSP confines the page. Aborting `signal` ends the Worker.
 export const spawnLocalWorker: WorkerSpawner = async function (args: SpawnArgs) {
   const { code, name, port, signal } = args;
-  const prepared = await prepareModules(code, getShimUrl());
+  const prepared = await prepareModules(code, getShimUrl(), args.hashOf);
   if (signal.aborted) {
     prepared.revoke();
     throw signal.reason;

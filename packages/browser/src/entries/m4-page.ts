@@ -16,6 +16,9 @@ interface CdpMessage {
 
 const sandbox = `${location.protocol}//${location.hostname}:${Number(location.port) + 1}`;
 const frame = mountIsolateFrame(`${sandbox}/isolate-host.html`);
+// ?helloTimeoutMs=… shortens the wait for a host that fails to boot (tests).
+const helloTimeoutMs =
+  Number(new URLSearchParams(location.search).get("helloTimeoutMs")) || undefined;
 
 const engine = new Worker("/dist/engine-m4.js", { type: "module" });
 const channel = new MessageChannel();
@@ -47,16 +50,64 @@ Reflect.set(window, "cdp", {
 engine.addEventListener("message", function onReady(event) {
   if (event.data?.type !== "ready") return;
   engine.removeEventListener("message", onReady);
-  engine.postMessage({ type: "connect" }, [channel.port2, frame.openPort()]);
+  engine.postMessage({ type: "connect", helloTimeoutMs }, [channel.port2, frame.openPort()]);
   document.getElementById("status")!.textContent = "connected";
 });
 
 // A second client of the same iframe, on this thread: `run` loads a worker with `body` as an
 // async method and returns what it resolves to. `lockdown` selects the shim's globalOutbound
 // mode; without it the CSP alone confines the worker.
-const loader = new BrowserWorkerLoader({ spawner: createRemoteSpawner(frame.openPort()) });
+const loader = new BrowserWorkerLoader({
+  spawner: createRemoteSpawner(frame.openPort(), { helloTimeoutMs }),
+});
 Reflect.set(window, "__m4", {
   origin: sandbox,
+  /** Ends the engine worker without a word, as a crash would. */
+  terminateEngine: () => engine.terminate(),
+  /**
+   * Spawns the same large module twice, then a second one, through a spawner whose host is a
+   * recorder, and reports what each spawn message carried.
+   */
+  async internProbe(): Promise<unknown> {
+    const { port1, port2 } = new MessageChannel();
+    const seen: Array<Record<string, unknown>> = [];
+    port2.onmessage = (event) => {
+      const message = event.data;
+      if (message.t === "spawn") {
+        const refs = Object.values(message.code.modules as Record<string, any>).map((m) => ({
+          textRef: m.textRef,
+          hasText: m.text !== undefined,
+          inline: typeof m === "string" || m.js !== undefined,
+        }));
+        seen.push({ refs, forget: message.forget ?? [] });
+      }
+    };
+    port2.postMessage({ t: "hello" });
+    const spawner = createRemoteSpawner(port1, { internBudgetChars: 3000, pingMs: 60_000 });
+    const abort = new AbortController();
+    const spawn = (source: string) => {
+      const channel = new MessageChannel();
+      void spawner({
+        code: { mainModule: "m.js", modules: { "m.js": source, "tiny.js": "export {};" } },
+        name: "probe",
+        port: channel.port2,
+        outbound: "blocked",
+        heartbeatMs: 0,
+        signal: abort.signal,
+        onError() {},
+      }).catch(() => {});
+    };
+    const a = `export const a = "${"a".repeat(2000)}";`;
+    const b = `export const b = "${"b".repeat(2000)}";`;
+    spawn(a);
+    spawn(a);
+    spawn(b);
+    spawn(a);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    abort.abort();
+    spawner.close();
+    return seen;
+  },
   async run(body: string, arg: unknown, lockdown = false): Promise<unknown> {
     const worker = loader.load({
       mainModule: "main.js",
