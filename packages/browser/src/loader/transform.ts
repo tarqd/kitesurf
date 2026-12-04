@@ -148,13 +148,26 @@ const analyses = new Map<string, Analysis>();
 const CJS_HEAD = "(function(exports,require,module,__filename,__dirname){";
 const CJS_TAIL = "\n})";
 
+// The lexer decodes a specifier with (0, eval), which a CSP without 'unsafe-eval' blocks, and
+// then reports none. Decodes the literal without eval: a plain one, or one with only JSON escapes.
+const decodeLiteral = function (raw: string, quoted: boolean): string | undefined {
+  const inner = quoted ? /^(["'])((?:(?!\1)[^\\\n]|\\.)*)\1$/.exec(raw)?.[2] : raw;
+  if (inner === undefined) return undefined;
+  if (!inner.includes("\\")) return inner;
+  try {
+    return JSON.parse(`"${inner}"`) as string;
+  } catch {
+    return undefined;
+  }
+};
+
 const lexImports = function (name: string, text: string, shift: number): ImportInfo[] {
   const [imports] = parse(text, name);
   const out: ImportInfo[] = [];
   for (const imp of imports) {
     if (imp.d === -2) continue; // import.meta
     out.push({
-      n: imp.n,
+      n: imp.n ?? decodeLiteral(text.slice(imp.s, imp.e), imp.d !== -1),
       s: imp.s - shift,
       e: imp.e - shift,
       ss: imp.ss - shift,
