@@ -1485,8 +1485,13 @@ export function installNamedPropertiesObject(): void {
   }
   const parent = Object.getPrototypeOf(ksGlobal);
   const object = Object.create(parent);
+  // A browser worker's global has an immutable prototype; there the named properties stay off.
+  try {
+    Object.setPrototypeOf(ksGlobal, object);
+  } catch {
+    return;
+  }
   namedProperties = { object, parent, getters: new Map() };
-  Object.setPrototypeOf(ksGlobal, object);
 }
 
 // Same names the eager registry stamped: no numeric, underscore, or dollar prefixes.
