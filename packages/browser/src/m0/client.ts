@@ -8,11 +8,27 @@ import type {
   InitTimings,
   MemoryStats,
   RenderResult,
+  WireError,
   WorkerRequest,
   WorkerResponse,
 } from "./protocol.ts";
 
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
+export type PanicReport = {
+  threw: boolean;
+  message: string;
+  isPoisoned: boolean;
+  nodeCount: number;
+  terminated: boolean;
+};
+
+const rebuildError = function (e: WireError): Error {
+  const err = new Error(e.message);
+  err.name = e.name;
+  if (e.stack) err.stack = e.stack;
+  return err;
+};
+
 type Pending = { resolve: (m: WorkerResponse) => void; reject: (e: Error) => void };
 
 export class CoreWorkerClient {
@@ -20,6 +36,7 @@ export class CoreWorkerClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
+  private dead: Error | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement | null,
@@ -27,16 +44,25 @@ export class CoreWorkerClient {
   ) {
     this.worker = new Worker(workerUrl, { type: "module" });
     this.ready = new Promise((resolve, reject) => {
-      this.worker.addEventListener("error", (e) => reject(new Error(e.message || "worker error")));
+      this.worker.addEventListener("error", (e) => {
+        const err = new Error(e.message || "worker error");
+        reject(err);
+        this.kill(err);
+      });
+      this.worker.addEventListener("messageerror", () => {
+        const err = new Error("worker messageerror: a message could not be deserialized");
+        reject(err);
+        this.kill(err);
+      });
       this.worker.addEventListener("message", (ev: MessageEvent<WorkerResponse>) => {
         const msg = ev.data;
         if (msg.type === "ready") resolve({ timings: msg.timings, memory: msg.memory });
-        else if (msg.type === "init-error") reject(new Error(msg.error));
+        else if (msg.type === "init-error") reject(rebuildError(msg.error));
         else if ("id" in msg) {
           const p = this.pending.get(msg.id);
           this.pending.delete(msg.id);
           if (!p) return;
-          if (msg.type === "error") p.reject(new Error(msg.error));
+          if (msg.type === "error") p.reject(rebuildError(msg.error));
           else p.resolve(msg);
         }
       });
@@ -45,8 +71,17 @@ export class CoreWorkerClient {
     this.ready.catch(() => {});
   }
 
+  // Marks the client dead: rejects every pending request now and every later call at once.
+  private kill(err: Error): void {
+    this.dead ??= err;
+    const all = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of all) p.reject(err);
+  }
+
   private async call(req: WithoutId<WorkerRequest>): Promise<WorkerResponse> {
     await this.ready;
+    if (this.dead) throw this.dead;
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -74,10 +109,11 @@ export class CoreWorkerClient {
     };
   }
 
-  async panic(): Promise<{ threw: boolean; message: string; terminated: boolean }> {
+  async panic(): Promise<PanicReport> {
     const msg = await this.call({ type: "panic" });
     if (msg.type !== "panic-result") throw new Error(`unexpected ${msg.type}`);
-    return { threw: msg.threw, message: msg.message, terminated: msg.terminated };
+    const { threw, message, isPoisoned, nodeCount, terminated } = msg;
+    return { threw, message, isPoisoned, nodeCount, terminated };
   }
 
   async stats(): Promise<MemoryStats> {
