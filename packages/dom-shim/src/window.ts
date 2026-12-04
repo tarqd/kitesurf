@@ -1485,10 +1485,14 @@ export function installNamedPropertiesObject(): void {
   }
   const parent = Object.getPrototypeOf(ksGlobal);
   const object = Object.create(parent);
-  // A browser worker's global has an immutable prototype; there the named properties stay off.
   try {
     Object.setPrototypeOf(ksGlobal, object);
   } catch {
+    // A browser worker's global has an immutable prototype, so the accessors go on its existing
+    // parent (the scope's prototype). Still an ordinary object, and lookup, strict unresolvable
+    // assignment, shadowing and delete behave as with the inserted object. `getters.has` runs
+    // before `Reflect.has(parent, ...)`, so an installed name is not mistaken for a native one.
+    namedProperties = { object: parent, parent, getters: new Map() };
     return;
   }
   namedProperties = { object, parent, getters: new Map() };
