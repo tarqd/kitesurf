@@ -58,7 +58,8 @@ class IsolateAbortedError extends Error {
  * isolate without unwinding; a browser worker cannot, so the call throws to cut off sync code.
  */
 export const abortIsolate = function (reason?: unknown): void {
-  const text = reason instanceof Error ? reason.message : reason === undefined ? "" : String(reason);
+  const text =
+    reason instanceof Error ? reason.message : reason === undefined ? "" : String(reason);
   const message: KsWorkerMessage = { type: "ks-abort", reason: text };
   scope.postMessage(message);
   try {
@@ -129,6 +130,24 @@ const blockNetwork = function (): void {
   }
 };
 
+// A browser worker's global inherits getter-only accessors (`location`, `navigator`, ...) that
+// workerd's global lacks, so page code assigning them would throw. Shadow each with a writable
+// own data property holding its current value.
+const makeInheritedAccessorsWritable = function (): void {
+  let proto: object | null = Object.getPrototypeOf(scope);
+  while (proto && proto !== Object.prototype) {
+    for (const key of Reflect.ownKeys(proto)) {
+      const desc = Object.getOwnPropertyDescriptor(proto, key);
+      if (!desc?.get || desc.set || Object.hasOwn(scope, key)) continue;
+      try {
+        const value: unknown = Reflect.get(scope, key);
+        Object.defineProperty(scope, key, { value, writable: true, configurable: true });
+      } catch {}
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+};
+
 class WorkerMain extends RpcTarget {
   async getEntrypoint(name: string | undefined, props: unknown): Promise<RpcTarget> {
     const ns = await mainReady;
@@ -190,6 +209,7 @@ const session = new RpcSession<any>(transport, new WorkerMain());
 const parent = session.getRemoteMain() as unknown as RpcStub<any> & ParentApi;
 
 Object.assign(env, await parent.getEnv());
+makeInheritedAccessorsWritable();
 
 if (init.outbound === "routed") {
   scope.fetch = async function (input: RequestInfo | URL, reqInit?: RequestInit) {
