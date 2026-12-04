@@ -9,6 +9,8 @@
 
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 import { lookup } from "node:dns";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream";
@@ -35,6 +37,76 @@ export function guardedLookup(hostname, options, callback) {
   });
 }
 
+// Opt-in upstream proxy, used only when HTTPS_PROXY / HTTP_PROXY is set (and NO_PROXY does not
+// match). Targets that are IP literals in a non-global range never go through it: a proxy cannot
+// reach them. TLS to the origin is verified against Node's trust store, which includes
+// NODE_EXTRA_CA_CERTS, so a TLS-terminating proxy's CA is trusted when that is set.
+function upstreamProxyFor(url, env = process.env) {
+  const value =
+    url.protocol === "https:"
+      ? (env.HTTPS_PROXY ?? env.https_proxy)
+      : (env.HTTP_PROXY ?? env.http_proxy);
+  if (!value) return null;
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (net.isIP(host) && addressRefusal(host) !== null) return null;
+  const noProxy = (env.NO_PROXY ?? env.no_proxy ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase());
+  for (const entry of noProxy) {
+    if (!entry) continue;
+    if (entry === "*" || entry === host) return null;
+    const suffix = entry.replace(/^\*?\./, "");
+    if (entry !== suffix || entry.startsWith(".")) {
+      if (host === suffix || host.endsWith(`.${suffix}`)) return null;
+    }
+  }
+  return new URL(value);
+}
+
+// Resolves the target name and refuses a non-global answer. Behind an upstream proxy the
+// connected address is the proxy's, so this is the only point the target's address is checked,
+// and it runs before the CONNECT; the proxy resolves the name again itself.
+function checkTarget(hostname) {
+  return new Promise((resolve, reject) => {
+    guardedLookup(hostname.replace(/^\[|\]$/g, ""), {}, (error) =>
+      error ? reject(error) : resolve(),
+    );
+  });
+}
+
+function proxyAuth(proxy) {
+  if (!proxy.username) return {};
+  const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+  return { "proxy-authorization": `Basic ${Buffer.from(credentials).toString("base64")}` };
+}
+
+// A raw tunnel to host:port through an HTTP proxy.
+function connectTunnel(proxy, url, signal) {
+  return new Promise((resolve, reject) => {
+    const port = url.port || "443";
+    const request = http.request({
+      host: proxy.hostname,
+      port: proxy.port || 80,
+      method: "CONNECT",
+      path: `${url.hostname}:${port}`,
+      headers: { host: `${url.hostname}:${port}`, ...proxyAuth(proxy) },
+      ...(signal ? { signal } : {}),
+    });
+    request.on("error", reject);
+    request.on("connect", (response, socket) => {
+      if (response.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`upstream proxy refused CONNECT ${url.host}: ${response.statusCode}`));
+      } else {
+        // A reset after the response is not the caller's error; the TLS layer reports its own.
+        socket.on("error", () => {});
+        resolve(socket);
+      }
+    });
+    request.end();
+  });
+}
+
 function decoderFor(encoding) {
   switch ((encoding ?? "").trim().toLowerCase()) {
     case "gzip":
@@ -54,19 +126,47 @@ function decoderFor(encoding) {
  * @returns {(input: string, init?: RequestInit) => Promise<Response>}
  */
 export function createGuardedFetch({ allowPrivate = false } = {}) {
-  return function guardedFetch(input, init = {}) {
-    return new Promise((resolve, reject) => {
-      const url = new URL(input);
+  return async function guardedFetch(input, init = {}) {
+    const url = new URL(input);
+    const proxy = upstreamProxyFor(url);
+    // Set for the tunnelled paths; undefined means connect directly with the guarded lookup.
+    let tunnel;
+    if (proxy) {
+      if (!allowPrivate) await checkTarget(url.hostname);
+      if (url.protocol === "https:") tunnel = await connectTunnel(proxy, url, init.signal);
+    }
+    return await new Promise((resolve, reject) => {
       const headers = Object.fromEntries(new Headers(init.headers));
       if (!headers["accept-encoding"]) headers["accept-encoding"] = "gzip, deflate, br";
       const body = init.body == null ? null : Buffer.from(init.body);
       if (body && !headers["content-length"]) headers["content-length"] = String(body.length);
-      const request = (url.protocol === "https:" ? https : http).request(url, {
+      const options = {
         method: init.method,
         headers,
-        ...(allowPrivate ? {} : { lookup: guardedLookup }),
         ...(init.signal ? { signal: init.signal } : {}),
-      });
+      };
+      let request;
+      if (tunnel) {
+        request = https.request(url, {
+          ...options,
+          agent: false,
+          createConnection: () => tls.connect({ socket: tunnel, servername: url.hostname }),
+        });
+      } else if (proxy) {
+        // Plain HTTP through a proxy: the request line carries the absolute URI.
+        request = http.request({
+          ...options,
+          host: proxy.hostname,
+          port: proxy.port || 80,
+          path: url.href,
+          headers: { ...headers, host: url.host, ...proxyAuth(proxy) },
+        });
+      } else {
+        request = (url.protocol === "https:" ? https : http).request(url, {
+          ...options,
+          ...(allowPrivate ? {} : { lookup: guardedLookup }),
+        });
+      }
       request.on("error", reject);
       // A fetch cannot complete an upgrade, so one is refused rather than left half open.
       request.on("upgrade", (_response, socket) => {
