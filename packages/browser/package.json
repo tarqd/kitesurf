@@ -9,7 +9,7 @@
     "build": "node scripts/build.mjs",
     "serve": "node scripts/serve.mjs",
     "test": "node scripts/build.mjs && playwright test",
-    "types": "tsc --noEmit && tsc --noEmit -p src/engine-host/tsconfig.json"
+    "types": "tsc --noEmit && tsc --noEmit -p src/engine-host/tsconfig.json && tsc --noEmit -p proxy-worker/tsconfig.json"
   },
   "dependencies": {
     "@kitesurf/dom-shim": "workspace:*",

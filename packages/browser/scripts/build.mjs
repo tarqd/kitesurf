@@ -14,7 +14,10 @@ import { workerTextPlugin } from "../src/loader/esbuild-plugin.mjs";
 import { engineHostBuildOptions } from "../src/engine-host/esbuild-options.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DIST = join(ROOT, "dist");
+// KS_BROWSER_DIST builds elsewhere (scripts/serve.mjs reads the same variable).
+const DIST = process.env.KS_BROWSER_DIST
+  ? resolve(process.env.KS_BROWSER_DIST)
+  : join(ROOT, "dist");
 const CORE_PKG = resolve(ROOT, "../core/pkg");
 const ENTRIES = join(ROOT, "src/entries");
 

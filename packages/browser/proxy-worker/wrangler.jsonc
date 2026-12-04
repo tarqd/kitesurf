@@ -1,0 +1,15 @@
+{
+  // A template: no account, routes or secrets. Run `wrangler dev` here for a local check.
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "kitesurf-browser-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-11",
+  // The platform then also refuses fetches to private and loopback addresses.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": {
+    // The origin of the page that hosts the engine; "*" is fine because the proxy takes no
+    // credentials, but a deployment should name its own origin.
+    "ALLOW_ORIGIN": "*",
+  },
+  "limits": { "cpu_ms": 30000 },
+}
