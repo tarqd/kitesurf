@@ -5,7 +5,16 @@
 // The viewport: draws Page.screencastFrame images on a canvas and forwards canvas input as CDP.
 
 import type { CdpClient } from "./cdp-client.ts";
-import { canvasPoint, cdpButton, cdpButtons, cdpModifiers, keyParams } from "./input-map.ts";
+import {
+  buttonsIn,
+  canvasPoint,
+  cdpButtons,
+  cdpModifiers,
+  heldButton,
+  keyParams,
+  wheelPixels,
+  type FrameView,
+} from "./input-map.ts";
 
 export interface ViewerOptions {
   canvas: HTMLCanvasElement;
@@ -18,38 +27,74 @@ export interface ViewerStats {
   lastFrameAt: number;
 }
 
+interface Queued {
+  method: string;
+  params: Record<string, any>;
+}
+
+// A second click within this time and distance of the first, on the same button, extends it.
+const MULTI_CLICK_MS = 500;
+const MULTI_CLICK_PX = 5;
+
 export class Viewer {
   readonly canvas: HTMLCanvasElement;
   readonly client: CdpClient;
   readonly stats: ViewerStats = { frames: 0, lastFrameAt: 0 };
   sessionId = "";
+  /** Set once the engine or the viewed target is gone; `onclose` runs then. */
+  closedReason: string | undefined;
+  onclose: ((reason: string) => void) | undefined;
+  targetId = "";
   #frameId = "";
-  #queue: Array<{ method: string; params: object }> = [];
+  #queue: Queued[] = [];
   #draining = false;
   readonly #format: "jpeg" | "png";
+  // The page geometry of the latest frame, which input maps onto.
+  #view: FrameView;
+  // The canvas size this viewer last chose, so only an outside change restarts the screencast.
+  #sized = { width: 0, height: 0 };
+  #buttons = 0;
+  #lastPoint = { x: 0, y: 0 };
+  #click = { count: 0, at: 0, clientX: 0, clientY: 0, bit: 0 };
+  #heldKeys = new Map<string, Record<string, unknown>>();
+  // Key codes whose down was left to the browser (paste), so their up is too.
+  readonly #browserKeys = new Set<string>();
+  // After Escape, the next Tab is the browser's: the keyboard way out of the canvas.
+  #escaped = false;
 
   constructor(opts: ViewerOptions) {
     this.canvas = opts.canvas;
     this.client = opts.client;
     this.#format = opts.format ?? "jpeg";
+    this.#view = this.#canvasView();
   }
 
   /** Creates a page target, attaches, starts the screencast and wires canvas input. */
   async start(): Promise<void> {
+    this.client.onClose((reason) => this.#close(reason));
     const { targetId } = await this.client.send("Target.createTarget", { url: "about:blank" });
+    this.targetId = targetId;
     const { sessionId } = await this.client.send("Target.attachToTarget", {
       targetId,
       flatten: true,
     });
     this.sessionId = sessionId;
+    this.client.on("Target.detachedFromTarget", (params) => {
+      if (params.sessionId === this.sessionId) this.#close("target detached");
+    });
+    this.client.on("Target.targetDestroyed", (params) => {
+      if (params.targetId === this.targetId) this.#close("target destroyed");
+    });
+    await this.client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     const { frameTree } = await this.page("Page.getFrameTree");
     this.#frameId = frameTree.frame.id;
     this.client.on("Page.screencastFrame", (params, ev) => {
       if (ev.sessionId !== this.sessionId) return;
-      void this.#draw(params.data, params.sessionId);
+      void this.#draw(params.data, params.sessionId, params.metadata);
     });
     this.#wireInput();
-    await this.#startScreencast();
+    this.#watchSize();
+    await this.#applySize();
   }
 
   page(method: string, params?: object): Promise<Record<string, any>> {
@@ -73,39 +118,107 @@ export class Viewer {
       await this.page("Page.setDocumentContent", { frameId: this.#frameId, html: text });
     } else {
       const r = await this.page("Page.navigate", { url: text });
+      if (r.errorText) throw new Error(r.errorText);
       if (r.frameId) this.#frameId = r.frameId;
     }
   }
 
-  async #startScreencast(): Promise<void> {
+  /** Sets the viewport (the canvas size in CSS pixels) and restarts the screencast at it. */
+  async resize(width: number, height: number): Promise<void> {
+    this.canvas.width = width;
+    this.canvas.height = height;
+    await this.#applySize();
+  }
+
+  #close(reason: string): void {
+    if (this.closedReason !== undefined) return;
+    this.closedReason = reason;
+    this.#queue.length = 0;
+    this.onclose?.(reason);
+  }
+
+  #canvasView(): FrameView {
+    return { width: this.canvas.width, height: this.canvas.height, offsetTop: 0, scale: 1 };
+  }
+
+  // A script or the page changing the canvas size is a viewport change: tell the engine.
+  #watchSize(): void {
+    new MutationObserver(() => {
+      const { width, height } = this.canvas;
+      if (width !== this.#sized.width || height !== this.#sized.height) {
+        void this.#applySize().catch(() => undefined);
+      }
+    }).observe(this.canvas, { attributes: true, attributeFilter: ["width", "height"] });
+  }
+
+  async #applySize(): Promise<void> {
+    const { width, height } = this.canvas;
+    this.#sized = { width, height };
+    this.#view = this.#canvasView();
+    await this.page("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await this.page("Page.stopScreencast").catch(() => undefined);
     await this.page("Page.startScreencast", {
       format: this.#format,
       quality: 85,
-      maxWidth: this.canvas.width,
-      maxHeight: this.canvas.height,
+      maxWidth: width,
+      maxHeight: height,
     });
   }
 
-  async #draw(base64: string, ackId: number): Promise<void> {
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/" + this.#format }));
-    this.canvas.getContext("2d")!.drawImage(bitmap, 0, 0, this.canvas.width, this.canvas.height);
-    bitmap.close();
-    this.stats.frames++;
-    this.stats.lastFrameAt = performance.now();
-    // An unacknowledged frame stalls the stream once maxFramesInFlight are outstanding.
-    void this.page("Page.screencastFrameAck", { sessionId: ackId });
+  async #draw(base64: string, ackId: number, meta?: Record<string, number>): Promise<void> {
+    try {
+      if (this.closedReason !== undefined) return;
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/" + this.#format }));
+      try {
+        // The frame says what viewport it shows; follow it, so input maps to what is drawn.
+        const width = meta?.deviceWidth || this.canvas.width;
+        const height = meta?.deviceHeight || this.canvas.height;
+        if (width !== this.canvas.width || height !== this.canvas.height) {
+          this.#sized = { width, height };
+          this.canvas.width = width;
+          this.canvas.height = height;
+        }
+        this.#view = {
+          width,
+          height,
+          offsetTop: meta?.offsetTop ?? 0,
+          scale: meta?.pageScaleFactor || 1,
+        };
+        this.canvas.getContext("2d")!.drawImage(bitmap, 0, 0, width, height);
+      } finally {
+        bitmap.close();
+      }
+      this.stats.frames++;
+      this.stats.lastFrameAt = performance.now();
+    } catch (e) {
+      console.warn("kitesurf viewer: frame dropped", e);
+    } finally {
+      // An unacknowledged frame stalls the stream once maxFramesInFlight are outstanding.
+      this.page("Page.screencastFrameAck", { sessionId: ackId }).catch(() => undefined);
+    }
   }
 
-  // Input is sent one event at a time so the page sees them in order; a pending mouse move that
-  // has not been sent is replaced by a newer one.
-  #enqueue(method: string, params: Record<string, unknown>): void {
+  // Input is sent one event at a time so the page sees them in order. A queued mouse move is
+  // replaced by a newer one, and consecutive queued wheel deltas on one modifier set add up.
+  #enqueue(method: string, params: Record<string, any>): void {
+    if (this.closedReason !== undefined) return;
     const last = this.#queue[this.#queue.length - 1];
-    if (
+    if (last && params.type === "mouseMoved" && last.params.type === "mouseMoved") {
+      this.#queue[this.#queue.length - 1] = { method, params };
+    } else if (
       last &&
-      params.type === "mouseMoved" &&
-      (last.params as Record<string, unknown>).type === "mouseMoved"
+      params.type === "mouseWheel" &&
+      last.params.type === "mouseWheel" &&
+      last.params.modifiers === params.modifiers
     ) {
+      params.deltaX += last.params.deltaX;
+      params.deltaY += last.params.deltaY;
       this.#queue[this.#queue.length - 1] = { method, params };
     } else {
       this.#queue.push({ method, params });
@@ -116,7 +229,11 @@ export class Viewer {
   async #drain(): Promise<void> {
     this.#draining = true;
     try {
-      for (let next = this.#queue.shift(); next; next = this.#queue.shift()) {
+      for (
+        let next = this.#queue.shift();
+        next && this.closedReason === undefined;
+        next = this.#queue.shift()
+      ) {
         await this.page(next.method, next.params).catch(() => undefined);
       }
     } finally {
@@ -124,55 +241,143 @@ export class Viewer {
     }
   }
 
+  #mouse(type: string, e: MouseEvent, buttons: number, extra: Record<string, unknown>): void {
+    const { x, y } = canvasPoint(this.canvas, e.clientX, e.clientY, this.#view);
+    this.#lastPoint = { x, y };
+    this.#enqueue("Input.dispatchMouseEvent", {
+      type,
+      x,
+      y,
+      modifiers: cdpModifiers(e),
+      button: "none",
+      buttons: cdpButtons(buttons),
+      ...extra,
+    });
+  }
+
+  // Presses and releases buttons until the held set is the event's own `buttons`, so a chorded
+  // button or a release the canvas never saw is still delivered, in order.
+  #syncButtons(e: PointerEvent): boolean {
+    const before = this.#buttons;
+    const after = e.buttons;
+    this.#buttons = after;
+    let changed = false;
+    for (const { bit, name } of buttonsIn(after & ~before)) {
+      const sameClick =
+        this.#click.bit === bit &&
+        e.timeStamp - this.#click.at < MULTI_CLICK_MS &&
+        Math.hypot(e.clientX - this.#click.clientX, e.clientY - this.#click.clientY) <=
+          MULTI_CLICK_PX;
+      this.#click = {
+        count: sameClick ? this.#click.count + 1 : 1,
+        at: e.timeStamp,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        bit,
+      };
+      this.#mouse("mousePressed", e, before | bit, { button: name, clickCount: this.#click.count });
+      changed = true;
+    }
+    for (const { bit, name } of buttonsIn(before & ~after)) {
+      this.#mouse("mouseReleased", e, after, {
+        button: name,
+        clickCount: this.#click.bit === bit ? this.#click.count : 1,
+      });
+      changed = true;
+    }
+    return changed;
+  }
+
+  // A release the canvas never saw (capture lost, window blurred) ends the drag where it was.
+  #releaseAll(): void {
+    for (const { bit, name } of buttonsIn(this.#buttons)) {
+      this.#buttons &= ~bit;
+      this.#enqueue("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        ...this.#lastPoint,
+        modifiers: 0,
+        button: name,
+        buttons: cdpButtons(this.#buttons),
+        clickCount: this.#click.bit === bit ? this.#click.count : 1,
+      });
+    }
+  }
+
+  #releaseKeys(): void {
+    for (const up of this.#heldKeys.values()) this.#enqueue("Input.dispatchKeyEvent", up);
+    this.#heldKeys.clear();
+    this.#browserKeys.clear();
+  }
+
   #wireInput(): void {
     const canvas = this.canvas;
-    let buttons = 0;
-    const mouse = function (
-      v: Viewer,
-      type: string,
-      e: MouseEvent | WheelEvent,
-      extra: Record<string, unknown> = {},
-    ): void {
-      const { x, y } = canvasPoint(canvas, e.clientX, e.clientY);
-      v.#enqueue("Input.dispatchMouseEvent", {
-        type,
-        x,
-        y,
-        modifiers: cdpModifiers(e),
-        button: type === "mouseMoved" ? "none" : cdpButton(e.button),
-        buttons: cdpButtons(buttons),
-        ...extra,
-      });
-    };
-    canvas.addEventListener("mousemove", (e) => mouse(this, "mouseMoved", e));
-    canvas.addEventListener("mousedown", (e) => {
+    canvas.addEventListener("pointerdown", (e) => {
       canvas.focus();
-      buttons = e.buttons;
-      mouse(this, "mousePressed", e, { clickCount: e.detail || 1 });
+      // Buttons other than left and right autoscroll or navigate the viewer's own page.
+      if (e.button !== 0 && e.button !== 2) e.preventDefault();
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // The pointer is already gone; the release path still runs.
+      }
+      this.#syncButtons(e);
     });
+    canvas.addEventListener("pointermove", (e) => {
+      if (this.#syncButtons(e)) return;
+      this.#mouse("mouseMoved", e, e.buttons, { button: heldButton(e.buttons) });
+    });
+    canvas.addEventListener("pointerup", (e) => {
+      if (e.button !== 0 && e.button !== 2) e.preventDefault();
+      this.#syncButtons(e);
+    });
+    canvas.addEventListener("pointercancel", () => this.#releaseAll());
+    canvas.addEventListener("lostpointercapture", () => this.#releaseAll());
+    // Compatibility mouse events carry the back and forward buttons' default actions.
     canvas.addEventListener("mouseup", (e) => {
-      buttons = e.buttons;
-      mouse(this, "mouseReleased", e, { clickCount: e.detail || 1 });
+      if (e.button !== 0 && e.button !== 2) e.preventDefault();
     });
+    window.addEventListener("blur", () => {
+      this.#releaseAll();
+      this.#releaseKeys();
+    });
+    canvas.addEventListener("blur", () => this.#releaseKeys());
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     canvas.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
-        mouse(this, "mouseWheel", e, { deltaX: e.deltaX, deltaY: e.deltaY, button: "none" });
+        const page = this.#view.height;
+        this.#mouse("mouseWheel", e, e.buttons, {
+          deltaX: wheelPixels(e.deltaX, e.deltaMode, this.#view.width),
+          deltaY: wheelPixels(e.deltaY, e.deltaMode, page),
+        });
       },
       { passive: false },
     );
+    // The page gets every key, Tab included, so a canvas can be a form. Escape then Tab, and
+    // Ctrl, Alt or Meta with Tab, belong to the browser, so the keyboard can leave the canvas.
     canvas.addEventListener("keydown", (e) => {
-      // Let the browser handle its own shortcuts and paste, which arrives as a paste event.
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+      const escaped = this.#escaped;
+      if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) this.#escaped = e.key === "Escape";
+      const paste =
+        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") ||
+        (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Insert");
+      const tabOut = e.key === "Tab" && (escaped || e.ctrlKey || e.altKey || e.metaKey);
+      // Paste arrives as a paste event, so the browser keeps the chord and the page gets text.
+      if (paste || tabOut) {
+        this.#browserKeys.add(e.code);
+        return;
+      }
       e.preventDefault();
       const k = keyParams(e);
+      this.#heldKeys.set(e.code, k.up);
       this.#enqueue("Input.dispatchKeyEvent", k.down);
       if (k.char) this.#enqueue("Input.dispatchKeyEvent", k.char);
     });
     canvas.addEventListener("keyup", (e) => {
+      if (this.#browserKeys.delete(e.code)) return;
       e.preventDefault();
+      this.#heldKeys.delete(e.code);
       this.#enqueue("Input.dispatchKeyEvent", keyParams(e).up);
     });
     canvas.addEventListener("paste", (e) => {

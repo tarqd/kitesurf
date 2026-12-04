@@ -4,10 +4,23 @@
 
 // Maps DOM mouse and keyboard events on the viewport canvas to CDP Input parameters.
 
-const BUTTONS = ["left", "middle", "right", "back", "forward"] as const;
+// DOM `buttons` bits, which are also CDP's `buttons` bits.
+const BUTTON_BITS = [
+  [1, "left"],
+  [4, "middle"],
+  [2, "right"],
+  [8, "back"],
+  [16, "forward"],
+] as const;
 
-export function cdpButton(button: number): string {
-  return BUTTONS[button] ?? "none";
+/** Each pressed button in a DOM `buttons` mask: its bit and CDP name. */
+export function buttonsIn(mask: number): Array<{ bit: number; name: string }> {
+  return BUTTON_BITS.filter(([bit]) => mask & bit).map(([bit, name]) => ({ bit, name }));
+}
+
+/** The CDP button name for the first button held in the mask. */
+export function heldButton(mask: number): string {
+  return buttonsIn(mask)[0]?.name ?? "none";
 }
 
 /** CDP modifier bits: Alt 1, Ctrl 2, Meta 4, Shift 8. */
@@ -25,17 +38,37 @@ export function cdpButtons(buttons: number): number {
   return buttons & 0x1f;
 }
 
-/** CSS pixel in the viewport for a client point on a canvas of any displayed size. */
+/** The geometry of the last frame: the viewport it shows, in CSS pixels, and the page scale. */
+export interface FrameView {
+  width: number;
+  height: number;
+  offsetTop: number;
+  scale: number;
+}
+
+/**
+ * CSS pixel in the page for a client point. The content box (not the border box, which the 1 px
+ * border inflates) maps onto the frame's device size, less the top offset, over the page scale.
+ */
 export function canvasPoint(
   canvas: HTMLCanvasElement,
   clientX: number,
   clientY: number,
+  view: FrameView = { width: canvas.width, height: canvas.height, offsetTop: 0, scale: 1 },
 ): { x: number; y: number } {
   const rect = canvas.getBoundingClientRect();
+  const x = clientX - rect.left - canvas.clientLeft;
+  const y = clientY - rect.top - canvas.clientTop;
+  const scale = view.scale > 0 ? view.scale : 1;
   return {
-    x: ((clientX - rect.left) * canvas.width) / rect.width,
-    y: ((clientY - rect.top) * canvas.height) / rect.height,
+    x: (x * view.width) / (canvas.clientWidth || 1) / scale,
+    y: ((y * view.height) / (canvas.clientHeight || 1) - view.offsetTop) / scale,
   };
+}
+
+/** Pixels for a wheel delta: lines are 40 px, pages are the viewport height. */
+export function wheelPixels(delta: number, deltaMode: number, pageSize: number): number {
+  return deltaMode === 1 ? delta * 40 : deltaMode === 2 ? delta * pageSize : delta;
 }
 
 export interface KeyParams {
@@ -44,7 +77,7 @@ export interface KeyParams {
   up: Record<string, unknown>;
 }
 
-/** The CDP key events for one DOM key press, as Chrome's own sequence: keyDown, char, keyUp. */
+/** The CDP key events for one DOM key press, in Chrome's order: rawKeyDown, char, keyUp. */
 export function keyParams(e: KeyboardEvent): KeyParams {
   const modifiers = cdpModifiers(e);
   const base = {
@@ -54,11 +87,12 @@ export function keyParams(e: KeyboardEvent): KeyParams {
     modifiers,
     location: e.location,
   };
-  // Ctrl or Meta chords do not enter text; Enter enters a line break.
-  const text =
-    e.ctrlKey || e.metaKey ? "" : e.key === "Enter" ? "\r" : e.key.length === 1 ? e.key : "";
+  // Ctrl or Meta chords enter no text, but AltGr reports as Ctrl+Alt and does. Code-point
+  // length, so a character of two UTF-16 units still counts. Enter enters a line break.
+  const shortcut = e.metaKey || (e.ctrlKey && !e.altKey);
+  const text = shortcut ? "" : e.key === "Enter" ? "\r" : [...e.key].length === 1 ? e.key : "";
   return {
-    down: { ...base, type: text ? "keyDown" : "rawKeyDown", autoRepeat: e.repeat },
+    down: { ...base, type: "rawKeyDown", autoRepeat: e.repeat },
     char: text ? { ...base, type: "char", text, unmodifiedText: text } : undefined,
     up: { ...base, type: "keyUp" },
   };
