@@ -27,6 +27,22 @@ for (const f of ["kitesurf_core_bg.wasm", "kitesurf_core.js", "kitesurf_core.glu
   else console.warn(`[browser] missing ${src}; run node scripts/build-wasm.mjs first`);
 }
 
+// puppeteer-core's browser build still reaches Node-only code through dynamic imports (the
+// `channel` connect path and launchers), which no browser run executes. Resolve it to nothing.
+const nodeOnlyEmptyPlugin = {
+  name: "kitesurf-node-only-empty",
+  setup(b) {
+    b.onResolve({ filter: /^(node:.*|@puppeteer\/browsers)$/ }, (args) => ({
+      path: args.path,
+      namespace: "ks-node-only-empty",
+    }));
+    b.onLoad({ filter: /.*/, namespace: "ks-node-only-empty" }, () => ({
+      contents: "module.exports = {};",
+      loader: "js",
+    }));
+  },
+};
+
 const allEntries = existsSync(ENTRIES)
   ? readdirSync(ENTRIES)
       .filter((f) => f.endsWith(".ts"))
@@ -48,7 +64,7 @@ await build({
   logLevel: "info",
   // Loaded-worker sources (page-script, dom-shim, page-renderer bundles) import as text.
   loader: { ".glue.js": "text", ".wasm": "binary" },
-  plugins: [workerTextPlugin],
+  plugins: [workerTextPlugin, nodeOnlyEmptyPlugin],
 });
 
 if (engineEntryPoints.length > 0) {
