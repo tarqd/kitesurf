@@ -56,8 +56,9 @@ export const ABOUT_HTML = `<!doctype html>
       Taffy lays out, Parley shapes text and vello paints, all of it
       written in Rust.</p></div>
     <div class="step"><span class="n">2</span><b>In your tab</b>
-      <p>Kiteloop runs the same engine in a Web Worker. Each page's JavaScript runs in its own
-      worker too, behind a DOM the engine provides.</p></div>
+      <p>Kiteloop runs that same engine in your browser. Cloudflare Workers are
+      replaced with Web Workers and a small API shim, and CDP goes over a MessagePort
+      instead of a WebSocket.</p></div>
     <div class="step"><span class="n">3</span><b>Frames and input</b>
       <p>The window you are looking at speaks the Chrome DevTools Protocol to the engine: it
       receives painted frames and sends back your clicks, scrolls, taps and keys.</p></div>
