@@ -35,6 +35,27 @@ interface Queued {
 // A second click within this time and distance of the first, on the same button, extends it.
 const MULTI_CLICK_MS = 500;
 const MULTI_CLICK_PX = 5;
+// A touch that moves less than this is a tap; past it, the touch pans.
+const TAP_SLOP_PX = 8;
+// A fling's velocity comes from the last stretch of movement; one too slow just stops.
+const FLING_SAMPLE_MS = 100;
+const FLING_MIN_SPEED = 0.3;
+const FLING_STOP_SPEED = 0.02;
+const FLING_DECAY_MS = 325;
+
+interface TouchSample {
+  t: number;
+  x: number;
+  y: number;
+}
+
+interface ActiveTouch {
+  id: number;
+  start: TouchSample;
+  last: TouchSample;
+  panning: boolean;
+  samples: TouchSample[];
+}
 
 export class Viewer {
   readonly canvas: HTMLCanvasElement;
@@ -61,6 +82,8 @@ export class Viewer {
   readonly #browserKeys = new Set<string>();
   // After Escape, the next Tab is the browser's: the keyboard way out of the canvas.
   #escaped = false;
+  #touch: ActiveTouch | undefined;
+  #fling = 0;
 
   constructor(opts: ViewerOptions) {
     this.canvas = opts.canvas;
@@ -309,10 +332,118 @@ export class Viewer {
     this.#browserKeys.clear();
   }
 
+  // Touch acts as on a phone: a drag scrolls the page under the finger as wheel deltas, a fling
+  // keeps scrolling while it decays, and a touch that barely moved is a left click. Only the
+  // first finger counts; the canvas sets touch-action none, so the browser never takes over.
+  #touchDown(e: PointerEvent): void {
+    if (this.#touch) return;
+    cancelAnimationFrame(this.#fling);
+    const at = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+    this.#touch = { id: e.pointerId, start: at, last: at, panning: false, samples: [at] };
+  }
+
+  #touchMove(e: PointerEvent): void {
+    const touch = this.#touch;
+    if (!touch || e.pointerId !== touch.id) return;
+    const { start, last } = touch;
+    if (!touch.panning && Math.hypot(e.clientX - start.x, e.clientY - start.y) < TAP_SLOP_PX) {
+      return;
+    }
+    touch.panning = true;
+    this.#touchScroll(start, last.x, last.y, e.clientX, e.clientY);
+    touch.last = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+    touch.samples.push(touch.last);
+    while (touch.samples.length > 2 && e.timeStamp - touch.samples[0]!.t > FLING_SAMPLE_MS) {
+      touch.samples.shift();
+    }
+  }
+
+  #touchUp(e: PointerEvent): void {
+    const touch = this.#touch;
+    if (!touch || e.pointerId !== touch.id) return;
+    this.#touch = undefined;
+    if (!touch.panning) {
+      const { x, y } = canvasPoint(this.canvas, e.clientX, e.clientY, this.#view);
+      this.#lastPoint = { x, y };
+      const base = { x, y, modifiers: 0, clickCount: 1 };
+      this.#enqueue("Input.dispatchMouseEvent", {
+        ...base,
+        type: "mouseMoved",
+        button: "none",
+        buttons: 0,
+      });
+      this.#enqueue("Input.dispatchMouseEvent", {
+        ...base,
+        type: "mousePressed",
+        button: "left",
+        buttons: 1,
+      });
+      this.#enqueue("Input.dispatchMouseEvent", {
+        ...base,
+        type: "mouseReleased",
+        button: "left",
+        buttons: 0,
+      });
+      return;
+    }
+    const first = touch.samples[0]!;
+    const dt = e.timeStamp - first.t;
+    if (dt <= 0 || e.timeStamp - touch.last.t > FLING_SAMPLE_MS) return;
+    // Velocity in client px per ms, then a frame-rate independent exponential decay.
+    let vx = (e.clientX - first.x) / dt;
+    let vy = (e.clientY - first.y) / dt;
+    if (Math.hypot(vx, vy) < FLING_MIN_SPEED) return;
+    let x = e.clientX;
+    let y = e.clientY;
+    let prev = performance.now();
+    const step = (now: number): void => {
+      const elapsed = Math.min(now - prev, 50);
+      prev = now;
+      const decay = Math.exp(-elapsed / FLING_DECAY_MS);
+      vx *= decay;
+      vy *= decay;
+      if (Math.hypot(vx, vy) < FLING_STOP_SPEED || this.closedReason !== undefined) return;
+      this.#touchScroll(touch.start, x, y, x + vx * elapsed, y + vy * elapsed);
+      x += vx * elapsed;
+      y += vy * elapsed;
+      this.#fling = requestAnimationFrame(step);
+    };
+    this.#fling = requestAnimationFrame(step);
+  }
+
+  // A finger moving from (fromX, fromY) to (toX, toY) scrolls the content with it: the wheel
+  // delta is the opposite movement, in page pixels, at the point where the touch began.
+  #touchScroll(
+    origin: { x: number; y: number },
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+  ): void {
+    const from = canvasPoint(this.canvas, fromX, fromY, this.#view);
+    const to = canvasPoint(this.canvas, toX, toY, this.#view);
+    const at = canvasPoint(this.canvas, origin.x, origin.y, this.#view);
+    this.#enqueue("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: at.x,
+      y: at.y,
+      modifiers: 0,
+      button: "none",
+      buttons: 0,
+      deltaX: from.x - to.x,
+      deltaY: from.y - to.y,
+    });
+  }
+
   #wireInput(): void {
     const canvas = this.canvas;
+    canvas.style.touchAction = "none";
     canvas.addEventListener("pointerdown", (e) => {
       canvas.focus();
+      if (e.pointerType === "touch") {
+        this.#touchDown(e);
+        return;
+      }
       // Buttons other than left and right autoscroll or navigate the viewer's own page.
       if (e.button !== 0 && e.button !== 2) e.preventDefault();
       try {
@@ -323,14 +454,22 @@ export class Viewer {
       this.#syncButtons(e);
     });
     canvas.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "touch") return this.#touchMove(e);
       if (this.#syncButtons(e)) return;
       this.#mouse("mouseMoved", e, e.buttons, { button: heldButton(e.buttons) });
     });
     canvas.addEventListener("pointerup", (e) => {
+      if (e.pointerType === "touch") return this.#touchUp(e);
       if (e.button !== 0 && e.button !== 2) e.preventDefault();
       this.#syncButtons(e);
     });
-    canvas.addEventListener("pointercancel", () => this.#releaseAll());
+    canvas.addEventListener("pointercancel", (e) => {
+      if (e.pointerType === "touch") {
+        if (this.#touch?.id === e.pointerId) this.#touch = undefined;
+        return;
+      }
+      this.#releaseAll();
+    });
     canvas.addEventListener("lostpointercapture", () => this.#releaseAll());
     // Compatibility mouse events carry the back and forward buttons' default actions.
     canvas.addEventListener("mouseup", (e) => {

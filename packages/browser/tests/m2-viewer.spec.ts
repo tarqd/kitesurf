@@ -214,6 +214,49 @@ test.describe("viewer canvas shows the page live and forwards input", () => {
     await expect.poll(() => evaluate(page, "scrollY")).toBe(before + (80 + 600) * perPixel);
   });
 
+  test("touch scrolls with a drag, keeps going after a fling and clicks on a tap", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;height:5000px;background:#3366cc"><button style="position:absolute;left:100px;top:100px;width:200px;height:100px"
+        onclick="log.push('tap')">go</button>${LOG}`,
+    );
+    await close(page, 600, 400, BLUE);
+    const box = (await page.locator("#screen").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + x, y: box.y + y }],
+      });
+
+    await touch("touchStart", 200, 150);
+    await touch("touchEnd");
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("tap");
+
+    // A drag that rests before lifting scrolls by its own length and no further.
+    await touch("touchStart", 400, 500);
+    for (let y = 480; y >= 300; y -= 20) await touch("touchMove", 400, y);
+    await page.waitForTimeout(300);
+    await touch("touchEnd");
+    await expect.poll(() => evaluate(page, "scrollY")).toBeGreaterThan(0);
+    await page.waitForTimeout(500);
+    const dragged = (await evaluate(page, "scrollY")) as number;
+    const perPixel = dragged / 200;
+    expect(perPixel).toBeGreaterThan(0);
+
+    // A quick flick carries on after the finger is gone.
+    await touch("touchStart", 400, 500);
+    for (let y = 440; y >= 380; y -= 30) await touch("touchMove", 400, y);
+    await touch("touchEnd");
+    await expect
+      .poll(() => evaluate(page, "scrollY"), { timeout: 5_000 })
+      .toBeGreaterThan(dragged + 120 * perPixel);
+    expect(await evaluate(page, "log.join()")).toBe("tap");
+  });
+
   test("a click lands where the content box says, through a scaled border", async ({
     viewer: page,
   }) => {
