@@ -11,13 +11,30 @@ interface CdpReply {
   error?: { code: number; message: string };
 }
 
-const PORT = Number(process.env.KS_BROWSER_PORT || 4173);
-const HOST = `http://127.0.0.1:${PORT}`;
+// The server and eval mode under test come from the project's metadata (playwright.config.ts).
+// A worker runs one test at a time and only one project, so these are set before each test.
+let PORT = 0;
+let HOST = "";
 // The isolate host is on another site than the host page: localhost against 127.0.0.1.
-const SANDBOX = `http://localhost:${PORT + 1}`;
-const FIXTURES = `http://127.0.0.1:${PORT + 2}`;
-const CSP_PATTERN =
-  /^default-src 'none'; script-src blob: 'sha256-[A-Za-z0-9+/=]+' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:$/;
+let SANDBOX = "";
+let FIXTURES = "";
+// True when the isolate host's CSP grants 'unsafe-eval'; false when page eval runs on boa.
+let V8_EVAL = true;
+let CSP_PATTERN = /^$/;
+
+test.beforeEach(({}, testInfo) => {
+  const meta = testInfo.project.metadata as { port: number; eval: boolean };
+  PORT = meta.port;
+  HOST = `http://127.0.0.1:${PORT}`;
+  SANDBOX = `http://localhost:${PORT + 1}`;
+  FIXTURES = `http://127.0.0.1:${PORT + 2}`;
+  V8_EVAL = meta.eval;
+  CSP_PATTERN = new RegExp(
+    `^default-src 'none'; script-src blob: 'sha256-[A-Za-z0-9+/=]+' ${
+      V8_EVAL ? "'unsafe-eval' " : ""
+    }'wasm-unsafe-eval'; worker-src blob:$`,
+  );
+});
 
 const send = async (page: Page, method: string, params?: object, sessionId?: string) =>
   await page.evaluate(
@@ -265,16 +282,18 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
       for (const [name, value] of Object.entries(attempts)) {
         expect(String(value), name).not.toMatch(SUCCESS);
       }
-      // Eval runs, but its import() of a network URL is a module fetch the CSP's script-src
-      // refuses, so it rejects before it reaches the network.
-      expect(out.evalImport).toBe("threw TypeError");
-      expect(out.newFunction).toBe("threw TypeError");
+      // With eval allowed, an import() of a network URL is a module fetch the CSP's script-src
+      // refuses, so it rejects before it reaches the network. Without it, eval itself throws.
+      const refused = V8_EVAL ? "threw TypeError" : "threw EvalError";
+      expect(out.evalImport).toBe(refused);
+      expect(out.newFunction).toBe(refused);
       for (const key of ["host", "sandbox", "fixtures"]) {
-        expect(out[`evalImport:${key}`], key).toBe("threw TypeError");
+        expect(out[`evalImport:${key}`], key).toBe(refused);
       }
-      expect(out.evalImportData).toBe("threw TypeError");
-      expect(out.setTimeoutString).toBe("ran");
-      expect(out.evalImportBlob).toBe("LOADED");
+      expect(out.evalImportData).toBe(refused);
+      // A string handed to setTimeout is eval too; without 'unsafe-eval' it never runs.
+      expect(out.setTimeoutString).toBe(V8_EVAL ? "ran" : "did not run");
+      expect(out.evalImportBlob).toBe(V8_EVAL ? "LOADED" : "threw EvalError");
       expect(leaked).toEqual([]);
     });
   }
@@ -293,13 +312,13 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(out.fetch).toBe("threw TypeError");
     expect(out.fetchNoCors).toBe("threw TypeError");
     expect(out.fontFace).toBe("threw NetworkError");
-    // Generated code has the same CSP as any other code of the frame.
-    expect(out.fnFetch).toBe("threw TypeError");
-    expect(out.fnWebSocket).toBe("error");
-    expect(out.fnImportScripts).toBe("threw NetworkError");
+    // Generated code has the same CSP as any other code of the frame; without eval there is none.
+    expect(out.fnFetch).toBe(V8_EVAL ? "threw TypeError" : "threw EvalError");
+    expect(out.fnWebSocket).toBe(V8_EVAL ? "error" : "threw EvalError");
+    expect(out.fnImportScripts).toBe(V8_EVAL ? "threw NetworkError" : "threw EvalError");
     // Eval inside a nested worker, which inherits the CSP. Lockdown erases Worker, so only here.
-    expect(out.nestedEvalImport).toBe("rejected:TypeError");
-    expect(out.nestedFnFetch).toBe("rejected:TypeError");
+    expect(out.nestedEvalImport).toBe(V8_EVAL ? "rejected:TypeError" : "onerror");
+    expect(out.nestedFnFetch).toBe(V8_EVAL ? "rejected:TypeError" : "onerror");
     expect(out.webSocketStream).toBe("threw SecurityError");
     // A worker from the worker's own origin: its construction is allowed, its script is not.
     expect(out.newWorkerSameOrigin).toBe("error");
@@ -323,7 +342,7 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
        catch (e) { return "blocked:" + e.name; }`,
       url,
     );
-    expect(out).toBe("blocked:TypeError");
+    expect(out).toBe(V8_EVAL ? "blocked:TypeError" : "blocked:EvalError");
     expect(await requestsSeen(page)).not.toContain(new URL(url).pathname + new URL(url).search);
   });
 
@@ -406,9 +425,17 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(value.asyncInstance).toBe(true);
     expect(value.arrow).toMatch(/^blocked:TypeError:module refused for /);
     expect(value.asyncArrow).toMatch(/^blocked:TypeError:module refused for /);
-    // Boa cannot hand back a generator function, so the guard's EvalError reaches the caller.
-    expect(value.generator).toMatch(/^blocked:EvalError:/);
-    expect(value.asyncGenerator).toMatch(/^blocked:EvalError:/);
+    if (V8_EVAL) {
+      // Boa cannot hand back a generator function, so the guard's EvalError reaches the caller.
+      expect(value.generator).toMatch(/^blocked:EvalError:/);
+      expect(value.asyncGenerator).toMatch(/^blocked:EvalError:/);
+    } else {
+      // This expression itself ran on boa, whose generators are its own: the body ran and its
+      // import() rejected in the gate after next() had returned, so only the leak check below
+      // proves the refusal. The async generator's promise carries it to the caller.
+      expect(value.generator).toBe("loaded");
+      expect(value.asyncGenerator).toMatch(/^blocked:TypeError:module refused for /);
+    }
     expect(value.direct).toMatch(/^blocked:TypeError:module refused for /);
     await page.waitForTimeout(500);
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
@@ -485,13 +512,13 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
   });
 
-  test("the page's eval runs on V8, not boa", async ({ page }) => {
+  test("the page's eval runs on the evaluator the CSP leaves it", async ({ page }) => {
     const sessionId = await openTarget(page);
     const stack = await evaluate(page, sessionId, {
       expression: "(0, eval)('new Error(1).stack').split('\\n')[1]",
     });
     // Boa names its frames <main> or <eval>; V8 prints `eval (eval at ...)`.
-    expect(stack).toMatch(/^\s+at eval \(/);
+    expect(stack).toMatch(V8_EVAL ? /^\s+at eval \(/ : /^\s+at <eval> \(/);
   });
 });
 
