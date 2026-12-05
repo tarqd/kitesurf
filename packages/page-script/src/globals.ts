@@ -35,6 +35,7 @@ import {
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { fetchGatedJsonModule, fetchGatedModuleSource } from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
+import { routeDynamicImportToBoa } from "./eval-helpers.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
@@ -413,6 +414,7 @@ export function installGlobals(
     const NativeFunction = globalThis.Function;
     const Patched: any = function (this: any, ...args: any[]) {
       try {
+        routeDynamicImportToBoa(args.map(String).join(","));
         return NativeFunction.apply(this, args);
       } catch (e: any) {
         if (
@@ -547,6 +549,7 @@ export function installGlobals(
     globalThis.eval = function (src: unknown): unknown {
       if (typeof src !== "string") return src;
       try {
+        routeDynamicImportToBoa(src);
         return nativeEval(src);
       } catch (e: any) {
         if (

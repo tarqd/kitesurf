@@ -155,6 +155,7 @@ import {
   findSvgAnchorAtPoint,
   packBoaResult,
   runExpression,
+  routeDynamicImportToBoa,
 } from "./eval-helpers.ts";
 import { installFetchShim, pageOriginFromUrl } from "./fetch-shim.ts";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
@@ -5297,6 +5298,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     let result: EvalResultBody;
     try {
+      routeDynamicImportToBoa(functionSource);
       const factory = new SyncFunction("return (" + functionSource + ");");
       const pageFunction = factory();
       if (typeof pageFunction !== "function") {

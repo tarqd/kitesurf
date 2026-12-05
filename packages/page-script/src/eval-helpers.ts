@@ -14,6 +14,15 @@ import type { DomRect, ShimElement } from "./types.ts";
 // code-generation EvalError falls back to Boa.
 const NATIVE_INDIRECT_EVAL: (source: string) => unknown = globalThis.eval;
 
+// Native eval's import() bypasses __ks_import and its script-gate policy (SRI, page CSP, mixed
+// content, loopback). Source that may contain one throws the error that selects Boa, whose
+// import() goes through the gate. A conservative text test: false positives only cost speed.
+export const routeDynamicImportToBoa = function (source: string): void {
+  if (/\bimport\b/.test(source)) {
+    throw new EvalError("Code generation from strings disallowed for this context");
+  }
+};
+
 export const AsyncFunction = (async () => {}).constructor as new (
   ...args: string[]
 ) => (...args: unknown[]) => Promise<unknown>;
@@ -295,6 +304,7 @@ const isCodeGenerationDisallowed = function (error: unknown): boolean {
 // The box keeps the async function from adopting a promise that awaitPromise leaves unawaited.
 const asyncExpression = function (expr: string): (() => Promise<{ value: unknown }>) | null {
   if (!/\bawait\b/.test(expr)) return null;
+  routeDynamicImportToBoa(expr);
   try {
     return new AsyncFunction("return { value: (" + expr + ") };") as () => Promise<{
       value: unknown;
@@ -319,6 +329,7 @@ export async function runExpression(
   try {
     const expr = typeof expression === "string" ? expression : "undefined";
     const asyncFunction = asyncExpression(expr);
+    if (!asyncFunction) routeDynamicImportToBoa(expr);
     let value = asyncFunction ? (await asyncFunction()).value : NATIVE_INDIRECT_EVAL(expr);
     if (
       awaitPromise &&
