@@ -144,4 +144,15 @@ export function markEngineFunctions(roots: readonly unknown[]): void {
       visitChain(Object.getPrototypeOf(root), 0);
     } catch {}
   }
+  // The guarded function constructors (page-script/src/eval-guard.ts) hang off the function
+  // prototypes, which the walk skips.
+  for (const sample of [
+    function () {},
+    async function () {},
+    function* () {},
+    async function* () {},
+  ]) {
+    const ctor = Object.getPrototypeOf(sample).constructor;
+    markNative(ctor, typeof ctor?.name === "string" ? ctor.name : "Function");
+  }
 }
