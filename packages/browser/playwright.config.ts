@@ -38,6 +38,8 @@ export default defineConfig({
       env: { KS_BROWSER_PORT: String(port) },
       reuseExistingServer: false,
     },
+    // Always started, even for unrelated specs (Playwright starts every webServer): needs ports
+    // boaPort to boaPort+2 free.
     {
       command: "node scripts/serve.mjs",
       url: `http://127.0.0.1:${boaPort}/__health`,

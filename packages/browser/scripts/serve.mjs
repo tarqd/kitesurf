@@ -11,7 +11,8 @@
 // Both serve the fetch proxy at /__ks_proxy: own origin only, no private targets unless
 // KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers. KS_BROWSER_PORT=0
 // picks free ports; a `[browser-harness] ready {...}` line then reports all three as JSON.
-// KS_ISOLATE_EVAL=0 drops 'unsafe-eval' from the isolate host's CSP (see isolateHostDocument).
+// KS_ISOLATE_EVAL=0 turns eval off (no 'unsafe-eval' in the isolate host's CSP, see
+// isolateHostDocument); any other value keeps it on.
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
