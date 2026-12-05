@@ -25,6 +25,10 @@ export interface EngineHostOptions {
    * its CSP. Page `eval` then runs on boa, as on Workers, since the CSP forbids V8 eval.
    */
   isolatePort?: MessagePort;
+  /** Path and query of the CDP session's request (`/devtools/browser?ks_font_profile=macos`). */
+  sessionPath?: string;
+  /** Headers of the session's upgrade request (`x-kitesurf-*`), where the engine reads options. */
+  sessionHeaders?: Record<string, string>;
   /** How long the isolate host may take to boot before every spawn fails; default 10 s. */
   helloTimeoutMs?: number;
 }
@@ -86,7 +90,8 @@ export function startEngineHost(
   // redirect hops, prefetch, fonts and images. The patched Request keeps forbidden headers.
   if (proxyUrl) installUnguardedRequest();
   const { session } = createTransportSession(messagePortTransport(port), env, ctx, {
-    url: "https://kitesurf.invalid/devtools/browser",
+    url: `https://kitesurf.invalid${options.sessionPath ?? "/devtools/browser"}`,
+    headers: options.sessionHeaders,
     ...(proxyUrl
       ? {
           host: {

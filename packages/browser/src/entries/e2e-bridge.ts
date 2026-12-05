@@ -13,23 +13,30 @@ declare global {
     __ksE2eFrame(id: number, data: string): void;
     __ksE2eClosed(id: number): void;
     ksE2e: {
-      open(id: number): Promise<void>;
+      open(id: number, session: SessionRequest): Promise<void>;
       send(id: number, data: string): void;
       close(id: number): void;
     };
   }
 }
 
+/** The CDP upgrade request the test made: path with query, and its headers. */
+interface SessionRequest {
+  sessionPath: string;
+  sessionHeaders: Record<string, string>;
+}
+
 const callbacks = window;
 const connections = new Map<number, EngineConnection>();
 
 window.ksE2e = {
-  async open(id) {
+  async open(id, session) {
     // Egress goes through the harness origin's fetch proxy, which keeps Cookie, Referer and
     // Sec-Fetch-*. The engine's private-network check stays on, as in the Workers e2e engine.
     const engine = await startEngineWorker("/dist/engine-viewer.js", {
       proxyUrl: location.origin,
       allowPrivateNetwork: false,
+      ...session,
     });
     connections.set(id, engine);
     engine.port.onmessage = (ev: MessageEvent) => {

@@ -15,9 +15,17 @@ interface BridgeSocket {
 
 const base = process.env.KS_E2E_BRIDGE_URL;
 
-function connect(path: string): BridgeSocket {
+// Node's WebSocket cannot set upgrade headers, so they ride in this query parameter (base64 JSON)
+// and the bridge hands them to the engine as the session request's headers.
+const HEADERS_PARAM = "__ks_upgrade_headers";
+
+function connect(path: string, headers: Record<string, string>): BridgeSocket {
   if (!base) throw new Error("KS_E2E_BRIDGE_URL is not set; run scripts/e2e-in-browser.mjs");
-  const socket = new WebSocket(base + path);
+  const url = new URL(base + path);
+  if (Object.keys(headers).length > 0) {
+    url.searchParams.set(HEADERS_PARAM, Buffer.from(JSON.stringify(headers)).toString("base64url"));
+  }
+  const socket = new WebSocket(url);
   const queued: string[] = [];
   socket.addEventListener("open", () => {
     for (const m of queued.splice(0)) socket.send(m);
@@ -44,8 +52,12 @@ function binding(name: string): { fetch(input: string, init?: RequestInit): Prom
       if (name === "ENGINE" && headers.get("upgrade") === "websocket") {
         const url = new URL(input);
         const response = new Response(null, { status: 200 });
+        const upgrade: Record<string, string> = {};
+        headers.forEach((value, key) => {
+          if (key !== "upgrade") upgrade[key] = value;
+        });
         Object.defineProperty(response, "webSocket", {
-          value: connect(url.pathname + url.search),
+          value: connect(url.pathname + url.search, upgrade),
         });
         return response;
       }

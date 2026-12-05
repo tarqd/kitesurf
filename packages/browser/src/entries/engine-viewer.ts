@@ -18,6 +18,8 @@ interface ConnectMessage {
   proxyUrl?: string;
   proxyToken?: string;
   allowPrivateNetwork?: boolean;
+  sessionPath?: string;
+  sessionHeaders?: Record<string, string>;
 }
 
 scope.addEventListener("message", (event) => {
