@@ -76,6 +76,22 @@ test("requires copyright and license information in the leading comment", () => 
   assert.equal(hasCopyrightLicenseHeader("src/app.ts", "// Licensed under Apache 2.0\n"), false);
 });
 
+test("accepts the fork author as a first-party holder, but not elsewhere", () => {
+  const fork = apache.replace("Cloudflare, Inc.", "Chris Tarquini");
+  assert.equal(hasCopyrightLicenseHeader("src/app.ts", `${fork}\n\nexport {}`), true);
+  assert.equal(
+    hasCopyrightLicenseHeader("src/app.ts", apache.replace("Cloudflare, Inc.", "Someone Else")),
+    false,
+  );
+  assert.equal(
+    hasCopyrightLicenseHeader(
+      "packages/dom-shim/src/idl/model.generated.ts",
+      "// Copyright (c) 2026 Chris Tarquini\n// Apache 2.0, WPT BSD-3-Clause, Webref MIT; see NOTICE\n",
+    ),
+    false,
+  );
+});
+
 test("requires upstream attribution for the vendored and generated data files", () => {
   assert.equal(
     hasCopyrightLicenseHeader(
