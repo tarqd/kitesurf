@@ -34,9 +34,8 @@ const isCodegenError = function (e: unknown): boolean {
   );
 };
 
-// Runs generated source on Boa, or null where the realm has no Boa (page workers): the guard's
-// EvalError then reaches the caller, as it does on Cloudflare Workers.
-export type BoaEvaluator = ((source: string) => unknown) | null;
+// Runs generated source on Boa and returns its result.
+export type BoaEvaluator = (source: string) => unknown;
 
 type FunctionKind = "function" | "async" | "generator" | "asyncGenerator";
 
@@ -55,9 +54,8 @@ const runsOnBoa = function (kind: FunctionKind): boolean {
 
 // `Function.prototype.constructor` and the async and generator function constructors reach the
 // same code generation as `Function`, so each is replaced by a guarded one that keeps the native
-// prototype object: `instanceof` and `.constructor` identity are unchanged. Arguments are
-// stringified once with ToString, so a stateful `toString` cannot show the guard different text
-// than V8 parses, and only primitive strings reach the native constructor and Boa.
+// prototype object. Arguments are stringified once, so only primitive strings reach V8 and Boa,
+// in a null-prototype list: an `Array.prototype` accessor cannot change what V8 reads back.
 export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): void {
   const NativeFunction = Function;
   const natives: Record<FunctionKind, FunctionConstructor> = {
@@ -70,7 +68,6 @@ export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): 
   for (const kind of Object.keys(natives) as FunctionKind[]) {
     const Native = natives[kind];
     const Guarded: any = function (this: unknown, ...args: unknown[]) {
-      // Null prototype: an Array.prototype accessor must not change what V8 reads back.
       const strs = setProto([], null) as string[];
       let joined = "";
       let params = "";
@@ -84,7 +81,7 @@ export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): 
         routeDynamicImportToBoa(joined);
         return construct(Native, strs, new.target || Guarded);
       } catch (e) {
-        if (boa && runsOnBoa(kind) && isCodegenError(e)) {
+        if (runsOnBoa(kind) && isCodegenError(e)) {
           const body = args.length ? strs[args.length - 1] : "";
           const fn = boa("(" + KIND_PREFIX[kind] + "(" + params + "\n){\n" + body + "\n})");
           if (typeof fn === "function") return fn;
@@ -110,7 +107,7 @@ export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): 
   (globalThis as { Function: unknown }).Function = guarded.function;
 };
 
-// Indirect eval with the same guard. A realm with no Boa throws the guard's EvalError.
+// Indirect eval with the same guard.
 export const installGuardedEval = function (boa: BoaEvaluator): void {
   const nativeEval = globalThis.eval;
   globalThis.eval = function (src: unknown): unknown {
@@ -119,7 +116,7 @@ export const installGuardedEval = function (boa: BoaEvaluator): void {
       routeDynamicImportToBoa(src);
       return nativeEval(src);
     } catch (e) {
-      if (boa && isCodegenError(e)) return boa(src);
+      if (isCodegenError(e)) return boa(src);
       throw e;
     }
   };
