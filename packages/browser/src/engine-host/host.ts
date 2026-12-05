@@ -57,13 +57,14 @@ function bundleWasm() {
   };
 }
 
-// The proxy fetches http(s) only. A data: or blob: URL names bytes already in this worker, so the
-// worker's own fetch answers it and the proxy never sees it.
+// The proxy fetches http(s) only. A data: URL carries its own bytes, so the worker's own fetch
+// answers it and the proxy never sees it. A blob: URL is not bypassed: it would resolve in the
+// harness origin's blob store, which holds the loader's module blobs, and the proxy refuses it.
 function localSchemesBypass(proxied: ExternalOutbound): ExternalOutbound {
   return {
     fetch(request: Request): Promise<Response> {
       const { protocol } = new URL(request.url);
-      return protocol === "data:" || protocol === "blob:" ? fetch(request) : proxied.fetch(request);
+      return protocol === "data:" ? fetch(request) : proxied.fetch(request);
     },
   };
 }
