@@ -11,8 +11,8 @@ import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
 import type { DomRect, ShimElement } from "./types.ts";
 import { routeDynamicImportToBoa } from "./eval-guard.ts";
 
-// Native eval runs where the engine grants it (KITESURF_NATIVE_EVAL); elsewhere workerd's
-// code-generation EvalError falls back to Boa.
+// Native eval runs where the host grants it (KITESURF_NATIVE_EVAL, or the browser build's isolate
+// frame); elsewhere the code-generation EvalError falls back to Boa.
 const NATIVE_INDIRECT_EVAL: (source: string) => unknown = globalThis.eval;
 
 export { routeDynamicImportToBoa };

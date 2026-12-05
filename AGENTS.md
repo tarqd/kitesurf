@@ -48,6 +48,8 @@ A pnpm monorepo. One line per package; read the code for details.
   through public APIs, with its own Cargo workspace and lockfile.
 - `packages/engine-server/`: serves the built `:dist` on Miniflare without `wrangler dev`, for the
   WPT, Playwright and Puppeteer runners (`scripts/wpt-engine.mjs serve`).
+- `packages/browser/`: the prototype port that runs the engine in a web browser, with Playwright
+  isolation tests.
 - `docker/`: the Docker image (`Dockerfile`, built from the repository root), which runs the
   engine on workerd alone behind `front.js` with the config from `scripts/workerd-config.mjs`,
   and the Jaeger compose file for `pnpm dev:tracing`. `.github/workflows/docker.yml` publishes
@@ -65,12 +67,12 @@ Engine-wide invariants. The owning code carries the detail; keep these in sync w
 
 - Runtime code generation (`Runtime.evaluate`, `eval`, `new Function`, computed `import()`) runs on
   boa inside the per-target PageScript isolate, in dev and production, never in the parent Worker.
-  Only `KITESURF_NATIVE_EVAL=1` on a local workerd (`packages/engine-server`, the Docker image)
-  changes this: the loaded workers get workerd's experimental native-eval flag, so the paths that
-  try V8 first (CDP evaluation, page `eval` and the `Function` constructors) stay on V8, as do
-  they in the browser build's isolate frame, which allows `'unsafe-eval'`. Any source that may
-  `import()` (`routeDynamicImportToBoa`) still goes to boa, whose `import()` passes the script
-  gate; page workers have no boa, so it throws there. Cloudflare rejects the flag.
+  Two places differ and keep V8 for the paths that try it first (CDP evaluation, page `eval` and the
+  `Function` constructors). `KITESURF_NATIVE_EVAL=1` on a local workerd (`packages/engine-server`,
+  the Docker image) gives the loaded workers workerd's experimental native-eval flag; Cloudflare
+  rejects it. The browser build's isolate frame (`packages/browser`) has `'unsafe-eval'` in its CSP.
+  Source that may `import()` (`routeDynamicImportToBoa`) still goes to boa, whose `import()` passes
+  the script gate.
 - The CDP WebSocket bounds the session. `BrowserSession` (`cdp/connection.ts`) holds the browser
   state and `ClientConnection` its one socket, and the session ends when that socket closes. No
   Durable Object holds it and nothing persists across connections.
