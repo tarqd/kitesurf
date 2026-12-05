@@ -3,9 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Runs page-created dedicated workers in their own loaded-worker isolate.
-// The script runs on V8 as sloppy CJS, with no boa fallback: eval and Function refuse source that
-// may import(). There is no DOM or core wasm. `fetch` uses the page's fetch shim, so worker
-// requests take the page's gateway route.
+// The script runs on V8 as sloppy CJS, with no boa fallback and no gate on `import()`; eval is
+// native only where the host allows it. There is no DOM or core wasm. `fetch` uses the page's
+// fetch shim, so worker requests take the page's gateway route.
 
 import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import type {
@@ -16,10 +16,6 @@ import type {
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
-import {
-  installGuardedEval,
-  installGuardedFunctionConstructors,
-} from "@kitesurf/page-script/eval-guard";
 import { installEventSource } from "@kitesurf/page-script/event-source";
 import { installFetchShim } from "@kitesurf/page-script/fetch-shim";
 import {
@@ -119,10 +115,6 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         // shim over the gated path so `withCredentials` selects the request's credentials mode.
         installEventSource();
         installScope(params, send);
-        // Native eval is on in this isolate and it has no Boa, so an eval'd import() would skip the
-        // script gate. Source that may import() throws EvalError, as on Cloudflare Workers.
-        installGuardedEval(null);
-        installGuardedFunctionConstructors(null);
         let mod: typeof import("./__ks_worker_script.js");
         try {
           mod = await import("./__ks_worker_script.js");
