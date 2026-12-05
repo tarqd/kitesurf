@@ -144,6 +144,17 @@ https://opensource.org/licenses/Apache-2.0
         line-height: 16px;
         text-align: center;
       }
+      .favicon.has-image,
+      .bookmarks b.has-image {
+        background: none !important;
+      }
+      .favicon img,
+      .bookmarks b img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
       #title {
         overflow: hidden;
         white-space: nowrap;
@@ -409,7 +420,7 @@ https://opensource.org/licenses/Apache-2.0
       <div class="tabstrip">
         <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
         <div class="tab">
-          <span class="favicon" aria-hidden="true">K</span>
+          <span class="favicon" id="favicon" aria-hidden="true">K</span>
           <span id="title">New Tab</span>
         </div>
         <div class="brand">Kite<span>loop</span></div>
@@ -455,7 +466,7 @@ https://opensource.org/licenses/Apache-2.0
         <div class="progress" aria-hidden="true"></div>
       </div>
       <nav class="bookmarks" aria-label="Bookmarks">
-        <button data-sample><b style="background: #f38020">K</b>Welcome</button>
+        <button data-url="about:kiteloop"><b style="background: #f38020">K</b>About</button>
         <button data-url="https://example.com/">
           <b style="background: #6b7280">E</b>example.com
         </button>

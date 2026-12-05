@@ -6,6 +6,8 @@
 // back, forward, reload, an address bar, bookmarks and an HTML editor panel. The engine runs in a
 // Web Worker; its network requests go to the same origin's proxy.
 
+import { ABOUT_HTML, ABOUT_URL } from "../demo/about-page.ts";
+import { faviconFor } from "../demo/favicons.ts";
 import { CdpClient } from "../viewer/cdp-client.ts";
 import { startEngineWorker, type EngineConnection } from "../viewer/engine-worker.ts";
 import { Viewer } from "../viewer/viewer.ts";
@@ -32,8 +34,9 @@ const timing = byId("timing");
 const back = byId<HTMLButtonElement>("back");
 const forward = byId<HTMLButtonElement>("forward");
 const toggleEditor = byId<HTMLButtonElement>("toggle-editor");
+const tabIcon = byId("favicon");
 
-const SAMPLE_HTML = `<title>Welcome to Kiteloop</title>
+const SAMPLE_HTML = `<title>My page</title>
 <style>
   body { font: 18px/1.5 system-ui, sans-serif; margin: 0; padding: 32px;
          background: linear-gradient(135deg, #fef6e4, #f3d2c1); }
@@ -45,9 +48,8 @@ const SAMPLE_HTML = `<title>Welcome to Kiteloop</title>
            background: #001858; color: white; cursor: pointer; }
 </style>
 <h1>Hello from Kitesurf</h1>
-<p>This page was laid out and painted by a browser engine running in WebAssembly,
-inside your browser tab. Pick a bookmark or type a URL above, or press
-<b>&lt;/&gt;</b> to render your own HTML.</p>
+<p>Edit this HTML and press <b>Render</b>. Kitesurf lays it out and paints it, and its
+script runs in the engine's own worker.</p>
 <div class="cards">
   <div class="card">Flexbox</div>
   <div class="card">Shadows &amp; gradients</div>
@@ -67,9 +69,10 @@ let starting: Promise<Viewer> | undefined;
 // Loads in flight, ours or the page's own (a clicked link); the progress bar shows while any run.
 let pending = 0;
 let pageLoading = false;
-// Rendered markup has no URL of its own: the address stays blank, and reload renders it again,
-// until a navigation (typed, history or a link in the page) replaces it.
-let markup: string | undefined;
+// Markup we render has no URL of its own: the address shows `url` (about:kiteloop, or blank for
+// the editor's HTML) and reload renders it again, until a navigation (typed, history or a link
+// in the page) replaces it.
+let internal: { url: string; html: string } | undefined;
 
 const setBusy = (): void => {
   document.body.classList.toggle("busy", pending > 0 || pageLoading);
@@ -83,8 +86,55 @@ const showError = (message: string | undefined): void => {
 // The address bar shows where the page is, except for rendered markup, which has no URL.
 const showUrl = (url: string): void => {
   if (document.activeElement === address) return;
-  if (markup !== undefined) url = "";
+  if (internal) url = internal.url;
   address.value = url === "about:blank" || url.startsWith("data:") ? "" : url;
+};
+
+// A site's own icon when it has one, else a letter tile in the given colour.
+const setIcon = function (
+  el: HTMLElement,
+  src: string | undefined,
+  letter: string,
+  color: string,
+): void {
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    el.replaceChildren(img);
+    el.classList.add("has-image");
+  } else {
+    el.textContent = letter;
+    el.style.background = color;
+    el.classList.remove("has-image");
+  }
+};
+
+let iconFor = "";
+const refreshTabIcon = async function (v: Viewer, url: string): Promise<void> {
+  const page = URL.parse(url);
+  if (internal || !page || !page.protocol.startsWith("http")) {
+    iconFor = "";
+    setIcon(tabIcon, undefined, "K", "var(--accent)");
+    return;
+  }
+  if (iconFor === page.origin) return;
+  iconFor = page.origin;
+  setIcon(
+    tabIcon,
+    undefined,
+    page.hostname.replace(/^www\./, "")[0]?.toUpperCase() ?? "?",
+    "#8a939e",
+  );
+  const r = await v
+    .page("Runtime.evaluate", {
+      expression: `document.querySelector('link[rel~="icon" i]')?.href ?? ""`,
+      returnByValue: true,
+    })
+    .catch(() => undefined);
+  const hint = typeof r?.result?.value === "string" && r.result.value ? r.result.value : undefined;
+  const src = await faviconFor(url, hint);
+  if (src && iconFor === page.origin) setIcon(tabIcon, src, "", "");
 };
 
 // Fits the viewport to the stage; the viewer restarts its screencast when the size changes.
@@ -103,7 +153,10 @@ const refreshChrome = async function (v: Viewer): Promise<void> {
     back.disabled = index <= 0;
     forward.disabled = index >= entries.length - 1;
     const current = entries[index];
-    if (current) showUrl(current.url);
+    if (current) {
+      showUrl(current.url);
+      void refreshTabIcon(v, current.url);
+    }
   } catch {
     back.disabled = forward.disabled = true;
   }
@@ -123,8 +176,13 @@ const refreshChrome = async function (v: Viewer): Promise<void> {
 // Follows the page's own navigations (links, history, script) as well as the ones we start.
 const watchPage = function (v: Viewer, client: CdpClient): void {
   const mine = (ev: { sessionId?: string }): boolean => ev.sessionId === v.sessionId;
-  client.on("Page.frameRequestedNavigation", (_params, ev) => {
-    if (mine(ev)) markup = undefined;
+  client.on("Page.frameRequestedNavigation", (params, ev) => {
+    if (!mine(ev)) return;
+    // Markup we render has a synthetic origin the engine gives no network, so a link out of
+    // it would fail in place. Open the target as a fresh top-level navigation instead.
+    const leavingMarkup = internal !== undefined && /^https?:/.test(params.url);
+    internal = undefined;
+    if (leavingMarkup) navigate(params.url);
   });
   client.on("Page.frameNavigated", (params, ev) => {
     if (!mine(ev) || params.frame?.parentId) return;
@@ -209,7 +267,12 @@ const normalizeAddress = (value: string): string => {
 
 const navigate = function (url: string): void {
   if (!url) return;
-  markup = undefined;
+  if (url === ABOUT_URL) {
+    history.replaceState(null, "", location.pathname);
+    openAbout();
+    return;
+  }
+  internal = undefined;
   address.value = url;
   address.blur();
   history.replaceState(null, "", `#${encodeURIComponent(url)}`);
@@ -217,19 +280,33 @@ const navigate = function (url: string): void {
   void run((v) => v.load(url), `load ${URL.parse(url)?.host || url}`).then(() => canvas.focus());
 };
 
-const renderMarkup = function (text: string): void {
-  markup = text;
-  address.value = "";
-  void run((v) => v.load(text), "render the HTML");
+const renderMarkup = function (text: string, url = ""): void {
+  internal = { url, html: text };
+  address.value = url;
+  void run((v) => v.load(text), url ? `open ${url}` : "render the HTML");
 };
 
+const openAbout = (): void => renderMarkup(ABOUT_HTML, ABOUT_URL);
+
 // Back and forward move through the engine's history, which rendered markup is not part of.
+// Its first entry is the blank document about:kiteloop was rendered into, so it shows that again.
 const go = function (delta: number): void {
-  markup = undefined;
+  internal = undefined;
   void run(async (v) => {
     const h = await v.page("Page.getNavigationHistory");
-    const entry = h.entries?.[h.currentIndex + delta];
-    if (entry) await v.page("Page.navigateToHistoryEntry", { entryId: entry.id });
+    const entries = h.entries ?? [];
+    // A link out of rendered markup leaves the engine's failed attempt next to our own
+    // navigation, so step over neighbouring entries for the same URL.
+    let index = h.currentIndex + delta;
+    while (entries[index]?.url === entries[h.currentIndex]?.url) index += delta;
+    while (delta > 0 && entries[index] && entries[index + 1]?.url === entries[index].url) index++;
+    const entry = entries[index];
+    if (!entry) return;
+    await v.page("Page.navigateToHistoryEntry", { entryId: entry.id });
+    if (entry.url === "about:blank") {
+      internal = { url: ABOUT_URL, html: ABOUT_HTML };
+      await v.load(ABOUT_HTML);
+    }
   });
 };
 
@@ -248,7 +325,7 @@ address.addEventListener("focus", () => address.select());
 back.addEventListener("click", () => go(-1));
 forward.addEventListener("click", () => go(1));
 byId("reload").addEventListener("click", () => {
-  if (markup !== undefined) renderMarkup(markup);
+  if (internal) renderMarkup(internal.html, internal.url);
   else void run((v) => v.page("Page.reload"));
 });
 toggleEditor.addEventListener("click", () => {
@@ -257,10 +334,14 @@ toggleEditor.addEventListener("click", () => {
 byId("close-editor").addEventListener("click", () => setEditor(false));
 byId("render").addEventListener("click", () => renderMarkup(html.value));
 for (const el of document.querySelectorAll<HTMLButtonElement>(".bookmarks button")) {
-  el.addEventListener("click", () => {
-    if (el.dataset.url) navigate(el.dataset.url);
-    else renderMarkup(SAMPLE_HTML);
-  });
+  const url = el.dataset.url ?? ABOUT_URL;
+  el.addEventListener("click", () => navigate(url));
+  const tile = el.querySelector("b");
+  if (tile && url.startsWith("http")) {
+    void faviconFor(url).then((src) => {
+      if (src) setIcon(tile, src, "", "");
+    });
+  }
 }
 
 html.value = SAMPLE_HTML;
@@ -268,7 +349,7 @@ new ResizeObserver(() => {
   if (viewer) fitCanvas();
 }).observe(stage);
 
-// A shared link names a URL to open, or #render for the editor; otherwise the welcome page shows.
+// A shared link names a URL to open, or #render for the editor; otherwise about:kiteloop shows.
 const shared = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : "";
 if (shared === "render") {
   setEditor(true);
@@ -276,5 +357,5 @@ if (shared === "render") {
 } else if (shared && !shared.startsWith("<")) {
   navigate(shared);
 } else {
-  renderMarkup(SAMPLE_HTML);
+  openAbout();
 }
