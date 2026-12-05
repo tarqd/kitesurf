@@ -9,6 +9,7 @@
 
 import { createServer } from "node:http";
 import { Readable, pipeline } from "node:stream";
+import { urlOnOrigin } from "../scripts/upstream-url.mjs";
 
 const ORIGIN_HEADER = "x-ks-original-origin";
 
@@ -28,7 +29,7 @@ export async function startFixturesServer(app) {
       }
       const hasBody = req.method !== "GET" && req.method !== "HEAD";
       const response = await app(
-        new Request(new URL(req.url ?? "/", original), {
+        new Request(urlOnOrigin(original, req.url ?? "/"), {
           method: req.method,
           headers,
           ...(hasBody ? { body: Readable.toWeb(req), duplex: "half" } : {}),

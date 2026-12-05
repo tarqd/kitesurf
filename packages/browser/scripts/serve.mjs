@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { handleProxyRequest } from "../src/proxy/handler.ts";
 import { PROXY_PATH } from "../src/proxy/envelope.ts";
 import { createGuardedFetch } from "./guarded-fetch.mjs";
+import { urlOnOrigin } from "./upstream-url.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.KS_BROWSER_PORT || 4173);
@@ -124,17 +125,18 @@ const logRequest = (label, req) => {
 // way the Workers e2e engine's outbound is its own fixtures worker, whatever host the page names.
 // The original origin travels in x-ks-original-origin and the Host header stays the page's.
 const UPSTREAM_ORIGIN = process.env.KS_PROXY_UPSTREAM_ORIGIN;
-const upstreamFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE });
+// Private addresses are allowed for that one origin only; the URL is built from it, so a request
+// path such as `//169.254.169.254/x` cannot name another host.
+const upstreamFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE && !UPSTREAM_ORIGIN });
+const upstreamOnlyFetch = UPSTREAM_ORIGIN ? createGuardedFetch({ allowPrivate: true }) : undefined;
 const guardedFetch = UPSTREAM_ORIGIN
   ? (input, init = {}) => {
       const target = new URL(input);
       const headers = new Headers(init.headers);
       headers.set("x-ks-original-origin", target.origin);
       headers.set("host", target.host);
-      return upstreamFetch(new URL(target.pathname + target.search, UPSTREAM_ORIGIN).href, {
-        ...init,
-        headers,
-      });
+      const url = urlOnOrigin(UPSTREAM_ORIGIN, target.pathname + target.search);
+      return upstreamOnlyFetch(url.href, { ...init, headers });
     }
   : upstreamFetch;
 
