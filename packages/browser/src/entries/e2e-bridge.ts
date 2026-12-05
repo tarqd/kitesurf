@@ -25,7 +25,12 @@ const connections = new Map<number, EngineConnection>();
 
 window.ksE2e = {
   async open(id) {
-    const engine = await startEngineWorker("/dist/engine-viewer.js");
+    // Egress goes through the harness origin's fetch proxy, which keeps Cookie, Referer and
+    // Sec-Fetch-*. The engine's private-network check stays on, as in the Workers e2e engine.
+    const engine = await startEngineWorker("/dist/engine-viewer.js", {
+      proxyUrl: location.origin,
+      allowPrivateNetwork: false,
+    });
     connections.set(id, engine);
     engine.port.onmessage = (ev: MessageEvent) => {
       const data: unknown = ev.data;

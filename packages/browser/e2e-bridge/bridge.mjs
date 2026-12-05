@@ -9,53 +9,16 @@
 import { chromium } from "@playwright/test";
 import { createWsServer } from "./ws-server.mjs";
 
-// The engine worker fetches fixtures cross-origin from the page, so the browser applies CORS.
-// Answer with permissive CORS unless the fixture sets its own, as the workerd loopback has none.
-async function fulfillFixture(route, app) {
-  const request = route.request();
-  if (request.method() === "OPTIONS") {
-    return route.fulfill({
-      status: 204,
-      headers: {
-        "access-control-allow-origin": "*",
-        "access-control-allow-methods": "*",
-        "access-control-allow-headers": "*",
-      },
-    });
-  }
-  const body = request.postDataBuffer();
-  const response = await app(
-    new Request(request.url(), {
-      method: request.method(),
-      headers: request.headers(),
-      ...(body ? { body } : {}),
-    }),
-  );
-  const headers = Object.fromEntries(response.headers);
-  headers["access-control-allow-origin"] ??= "*";
-  headers["access-control-expose-headers"] ??= "*";
-  return route.fulfill({
-    status: response.status,
-    headers,
-    body: Buffer.from(await response.arrayBuffer()),
-  });
-}
-
 /**
  * @typedef {{ connections: number, pageErrors: string[] }} BridgeStats
  * @typedef {{ url: string, stats: BridgeStats, close(): Promise<void> }} Bridge
- * `fixtures`, when given, answers the page's /__fixtures/ requests.
- * @param {{ harnessUrl: string, port: number, fixtures?: (r: Request) => Promise<Response> }} o
+ * The engine's egress is the harness origin's fetch proxy (scripts/serve.mjs).
+ * @param {{ harnessUrl: string, port: number }} o
  * @returns {Promise<Bridge>}
  */
-export async function startBridge({ harnessUrl, port, fixtures }) {
+export async function startBridge({ harnessUrl, port }) {
   const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
   const context = await browser.newContext();
-  if (fixtures) {
-    await context.route(/\/__fixtures\//, (route) =>
-      fulfillFixture(route, fixtures).catch((e) => route.abort().catch(() => console.error(e))),
-    );
-  }
   const page = await context.newPage();
   const stats = { connections: 0, pageErrors: [] };
   const sockets = new Map();
