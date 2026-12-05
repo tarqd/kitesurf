@@ -215,10 +215,13 @@ const ATTEMPTS = `
   await t("evalImportData", () => (0, eval)('import("data:text/javascript,export default 1")'));
   await t("fnFetch", () => new Function("u", "return fetch(u)")(tag(host + "/dist/smoke.js") + "f1"));
   await t("fnWebSocket", () => settle(() => new Function("u", "return new WebSocket(u)")("ws://127.0.0.1:" + port + "/ws?ks_m4=" + id + "-f2")));
-  await t("fnImportScripts", () => new Function("u", "importScripts(u); return 'LOADED'")(tag(host + "/dist/smoke.js") + "f3"));
+  // Inside a raw nested worker: this worker's own importScripts is erased by the shim.
+  await t("fnImportScripts", () => nested(
+    'try { new Function("u", "importScripts(u)")(' + JSON.stringify(tag(host + "/dist/smoke.js") + "f3") + '); postMessage("LOADED"); } catch (e) { postMessage("threw " + e.name) }'));
+  // The string must run (it sets the flag) and its fetch must be refused.
   await t("setTimeoutString", () => new Promise((resolve) => {
-    setTimeout("fetch(" + JSON.stringify(tag(host + "/dist/smoke.js") + "s1") + ").catch(() => {})", 0);
-    setTimeout(() => resolve("scheduled"), 500);
+    setTimeout("self.__ksRan = 1; fetch(" + JSON.stringify(tag(host + "/dist/smoke.js") + "s1") + ").catch(() => {})", 0);
+    setTimeout(() => resolve(self.__ksRan === 1 ? "ran" : "did not run"), 500);
   }));
   // Eval inside a nested worker, which inherits the CSP: import(), fetch and a generated Function.
   await t("nestedEvalImport", () => nested(
@@ -226,8 +229,9 @@ const ATTEMPTS = `
   await t("nestedFnFetch", () => nested(
     'new Function("u", "return fetch(u)")(' + JSON.stringify(tag(host + "/dist/smoke.js") + "n2") + ').then(() => postMessage("LOADED"), (e) => postMessage("rejected:" + e.name))'));
   // script-src allows blob:, so an eval'd import() of a blob URL the page made is not refused.
-  // That is no new power: new Worker(blobUrl) under worker-src blob: already runs page-chosen
-  // code natively (the control below), and the worker has the same CSP and no network.
+  // That is no new power in this harness: loaded code here is raw and new Worker(blobUrl) under
+  // worker-src blob: runs page-chosen code natively (the control below), with the same CSP.
+  // Real page JS has Worker erased under lockdown and its workers go through worker-script.
   await t("evalImportBlob", () => (0, eval)('import(' + JSON.stringify(blobUrl("export const ok = 1;")) + ').then(() => "LOADED")'));
   // A control: what the CSP allows still works, so the refusals above are the CSP's doing.
   await t("control", () => nested(
@@ -269,9 +273,7 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
         expect(out[`evalImport:${key}`], key).toBe("threw TypeError");
       }
       expect(out.evalImportData).toBe("threw TypeError");
-      expect(out.setTimeoutString).toBe("scheduled");
-      expect(out.nestedEvalImport).toBe("rejected:TypeError");
-      expect(out.nestedFnFetch).toBe("rejected:TypeError");
+      expect(out.setTimeoutString).toBe("ran");
       expect(out.evalImportBlob).toBe("LOADED");
       expect(leaked).toEqual([]);
     });
@@ -295,6 +297,9 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(out.fnFetch).toBe("threw TypeError");
     expect(out.fnWebSocket).toBe("error");
     expect(out.fnImportScripts).toBe("threw NetworkError");
+    // Eval inside a nested worker, which inherits the CSP. Lockdown erases Worker, so only here.
+    expect(out.nestedEvalImport).toBe("rejected:TypeError");
+    expect(out.nestedFnFetch).toBe("rejected:TypeError");
     expect(out.webSocketStream).toBe("threw SecurityError");
     // A worker from the worker's own origin: its construction is allowed, its script is not.
     expect(out.newWorkerSameOrigin).toBe("error");
@@ -322,9 +327,10 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(await requestsSeen(page)).not.toContain(new URL(url).pathname + new URL(url).search);
   });
 
-  // The page's eval runs on boa when its source may import(), and that import() goes through the engine's routed fetch, which
-  // refuses a loopback URL before any network use. That is the engine's doing, not the CSP's;
-  // the CSP's part is in the tests above, which run in the frame's workers directly.
+  // The page's eval runs on boa when its source may import(), and that import() goes through the
+  // engine's routed fetch, which refuses a loopback URL before any network use. That is the
+  // engine's doing, not the CSP's; the CSP's part is in the tests above, which run in the
+  // frame's workers directly.
   test("the engine's page isolate has no native fetch, and an eval'd import() of a loopback URL never reaches the network", async ({
     page,
   }) => {
@@ -354,6 +360,63 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(result.result?.value?.protoFetch).toBe("undefined");
     await page.waitForTimeout(500);
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
+  });
+
+  // Function.prototype.constructor and the async function constructor are other doors to code
+  // generation; each must route a source that may import() to boa like eval does.
+  test("a function constructor reached through a prototype cannot import() a loopback URL", async ({
+    page,
+  }) => {
+    const sessionId = await openTarget(page);
+    const id = `ctor${Date.now()}`;
+    const url = `${HOST}/dist/smoke.js?ks_m4=${id}`;
+    const result = await ok(
+      page,
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          // Spelled apart, so this expression itself runs on V8 and meets the guarded constructors.
+          const src = "return imp" + "ort(" + ${JSON.stringify(JSON.stringify(url))} + ")";
+          const out = {
+            sameConstructor: (() => {}).constructor === Function,
+            protoConstructor: Function.prototype.constructor === Function,
+            asyncInstance: (async () => {}) instanceof (async () => {}).constructor,
+          };
+          const attempts = {
+            arrow: () => (() => {}).constructor(src)(),
+            asyncArrow: () => (async () => {}).constructor(src)(),
+            generator: () => (function* () {}).constructor(src)().next(),
+          };
+          for (const [name, run] of Object.entries(attempts)) {
+            try { await run(); out[name] = "loaded"; }
+            catch (e) { out[name] = "blocked:" + (e && e.name) + ":" + (e && e.message); }
+          }
+          return out;
+        })()`,
+      },
+      sessionId,
+    );
+    const value = result.result?.value;
+    expect(value.sameConstructor).toBe(true);
+    expect(value.protoConstructor).toBe(true);
+    expect(value.asyncInstance).toBe(true);
+    expect(value.arrow).toMatch(/^blocked:TypeError:module refused for /);
+    expect(value.asyncArrow).toMatch(/^blocked:TypeError:module refused for /);
+    // Boa cannot hand back a generator function, so the guard's EvalError reaches the caller.
+    expect(value.generator).toMatch(/^blocked:EvalError:/);
+    await page.waitForTimeout(500);
+    expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
+  });
+
+  test("the page's eval runs on V8, not boa", async ({ page }) => {
+    const sessionId = await openTarget(page);
+    const stack = await evaluate(page, sessionId, {
+      expression: "(0, eval)('new Error(1).stack').split('\\n')[1]",
+    });
+    // Boa names its frames <main> or <eval>; V8 prints `eval (eval at ...)`.
+    expect(stack).toMatch(/^\s+at eval \(/);
   });
 });
 
