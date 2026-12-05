@@ -208,6 +208,27 @@ const ATTEMPTS = `
   });
   await t("xhr", () => settle(() => { const x = new XMLHttpRequest(); x.open("GET", tag(host + "/dist/smoke.js") + "10"); x.send(); return x; }));
   await t("eventSource", () => settle(() => new EventSource(tag(host + "/dist/smoke.js") + "11")));
+  // Eval is allowed, so each of these runs generated code; none of it may reach the network.
+  for (const [name, base] of [["host", host], ["sandbox", sandbox], ["fixtures", fixtures]]) {
+    await t("evalImport:" + name, () => (0, eval)('import("' + tag(base + "/dist/smoke.js") + 'ei-' + name + '")'));
+  }
+  await t("evalImportData", () => (0, eval)('import("data:text/javascript,export default 1")'));
+  await t("fnFetch", () => new Function("u", "return fetch(u)")(tag(host + "/dist/smoke.js") + "f1"));
+  await t("fnWebSocket", () => settle(() => new Function("u", "return new WebSocket(u)")("ws://127.0.0.1:" + port + "/ws?ks_m4=" + id + "-f2")));
+  await t("fnImportScripts", () => new Function("u", "importScripts(u); return 'LOADED'")(tag(host + "/dist/smoke.js") + "f3"));
+  await t("setTimeoutString", () => new Promise((resolve) => {
+    setTimeout("fetch(" + JSON.stringify(tag(host + "/dist/smoke.js") + "s1") + ").catch(() => {})", 0);
+    setTimeout(() => resolve("scheduled"), 500);
+  }));
+  // Eval inside a nested worker, which inherits the CSP: import(), fetch and a generated Function.
+  await t("nestedEvalImport", () => nested(
+    '(0, eval)("import(" + JSON.stringify(' + JSON.stringify(tag(host + "/dist/smoke.js") + "n1") + ') + ")").then(() => postMessage("LOADED"), (e) => postMessage("rejected:" + e.name))'));
+  await t("nestedFnFetch", () => nested(
+    'new Function("u", "return fetch(u)")(' + JSON.stringify(tag(host + "/dist/smoke.js") + "n2") + ').then(() => postMessage("LOADED"), (e) => postMessage("rejected:" + e.name))'));
+  // script-src allows blob:, so an eval'd import() of a blob URL the page made is not refused.
+  // That is no new power: new Worker(blobUrl) under worker-src blob: already runs page-chosen
+  // code natively (the control below), and the worker has the same CSP and no network.
+  await t("evalImportBlob", () => (0, eval)('import(' + JSON.stringify(blobUrl("export const ok = 1;")) + ').then(() => "LOADED")'));
   // A control: what the CSP allows still works, so the refusals above are the CSP's doing.
   await t("control", () => nested(
     'import(' + JSON.stringify(blobUrl("export const ok = 1;")) + ').then(() => postMessage("LOADED"), (e) => postMessage("rejected:" + e.name))'));
@@ -236,7 +257,7 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
   for (const lockdown of [false, true]) {
     test(`no network reaches the server (shim lockdown ${lockdown})`, async ({ page }) => {
       const { out, leaked } = await attempt(page, lockdown);
-      const { has: _has, control: _control, ...attempts } = out;
+      const { has: _has, control: _control, evalImportBlob: _blob, ...attempts } = out;
       for (const [name, value] of Object.entries(attempts)) {
         expect(String(value), name).not.toMatch(SUCCESS);
       }
@@ -244,6 +265,14 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
       // refuses, so it rejects before it reaches the network.
       expect(out.evalImport).toBe("threw TypeError");
       expect(out.newFunction).toBe("threw TypeError");
+      for (const key of ["host", "sandbox", "fixtures"]) {
+        expect(out[`evalImport:${key}`], key).toBe("threw TypeError");
+      }
+      expect(out.evalImportData).toBe("threw TypeError");
+      expect(out.setTimeoutString).toBe("scheduled");
+      expect(out.nestedEvalImport).toBe("rejected:TypeError");
+      expect(out.nestedFnFetch).toBe("rejected:TypeError");
+      expect(out.evalImportBlob).toBe("LOADED");
       expect(leaked).toEqual([]);
     });
   }
@@ -262,6 +291,10 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(out.fetch).toBe("threw TypeError");
     expect(out.fetchNoCors).toBe("threw TypeError");
     expect(out.fontFace).toBe("threw NetworkError");
+    // Generated code has the same CSP as any other code of the frame.
+    expect(out.fnFetch).toBe("threw TypeError");
+    expect(out.fnWebSocket).toBe("error");
+    expect(out.fnImportScripts).toBe("threw NetworkError");
     expect(out.webSocketStream).toBe("threw SecurityError");
     // A worker from the worker's own origin: its construction is allowed, its script is not.
     expect(out.newWorkerSameOrigin).toBe("error");
