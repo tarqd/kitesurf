@@ -11,6 +11,7 @@
 // Both serve the fetch proxy at /__ks_proxy: own origin only, no private targets unless
 // KS_PROXY_ALLOW_PRIVATE=1. PORT+2 is a fixtures origin with no CORS headers. KS_BROWSER_PORT=0
 // picks free ports; a `[browser-harness] ready {...}` line then reports all three as JSON.
+// KS_ISOLATE_EVAL=0 drops 'unsafe-eval' from the isolate host's CSP (see isolateHostDocument).
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -26,6 +27,9 @@ import { createGuardedFetch } from "./guarded-fetch.mjs";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.KS_BROWSER_PORT || 4173);
 const ALLOW_PRIVATE = process.env.KS_PROXY_ALLOW_PRIVATE === "1";
+// By default page eval runs on V8 in the frame's workers. KS_ISOLATE_EVAL=0 withholds
+// 'unsafe-eval', so V8 codegen throws and the engine runs eval on boa, a slower interpreter.
+const ISOLATE_EVAL = process.env.KS_ISOLATE_EVAL !== "0";
 // Mount points: URL prefix → directory. Earlier entries win.
 const MOUNTS = [
   [
@@ -101,7 +105,7 @@ async function isolateHostDocument(html) {
     body: html
       .toString()
       .replace(/<!-- @BUNDLE@.*?-->/, () => `<script type="module">${bundle}</script>`),
-    csp: `default-src 'none'; script-src blob: '${hash}' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:`,
+    csp: `default-src 'none'; script-src blob: '${hash}' ${ISOLATE_EVAL ? "'unsafe-eval' " : ""}'wasm-unsafe-eval'; worker-src blob:`,
   };
 }
 
