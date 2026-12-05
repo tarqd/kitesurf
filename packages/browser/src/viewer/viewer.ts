@@ -43,6 +43,30 @@ const FLING_MIN_SPEED = 0.3;
 const FLING_STOP_SPEED = 0.02;
 const FLING_DECAY_MS = 325;
 
+// The on-screen keyboard types into a hidden field that holds this between edits, so a
+// Backspace always has something to delete and so reaches us as an input event.
+const KEYBOARD_SENTINEL = "​​";
+const BACKSPACE = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 };
+const ENTER = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" };
+// Whether the element at a page point takes typed text (fields, text areas, contenteditable).
+const editableAt = (x: number, y: number): string => `(() => {
+  const el = document.elementFromPoint(${x}, ${y});
+  const t = el && el.closest("input, textarea, [contenteditable]");
+  if (!t) return false;
+  if (t.tagName === "TEXTAREA") return !t.disabled && !t.readOnly;
+  if (t.tagName !== "INPUT") return !!t.isContentEditable;
+  const nonText = ["button", "submit", "reset", "checkbox", "radio", "range", "color", "file",
+    "image", "hidden"];
+  return !t.disabled && !t.readOnly && !nonText.includes((t.type || "text").toLowerCase());
+})()`;
+
+interface PressedKey {
+  key: string;
+  code: string;
+  windowsVirtualKeyCode: number;
+  text?: string;
+}
+
 interface TouchSample {
   t: number;
   x: number;
@@ -84,6 +108,18 @@ export class Viewer {
   #escaped = false;
   #touch: ActiveTouch | undefined;
   #fling = 0;
+  // A phone shows its keyboard only for a focused text field, so a tap on an editable element
+  // focuses this hidden one, and what is typed into it is replayed to the page.
+  #keyboard: HTMLTextAreaElement | undefined;
+  #typed = KEYBOARD_SENTINEL;
+  #composing = false;
+  readonly #forwardedKeys = new Set<string>();
+  // Whether the element under the current touch is editable, asked when the touch starts so
+  // the answer is in by the time a tap ends, while focusing can still open the keyboard.
+  #editableUnderTouch: boolean | undefined;
+  #touchProbe = 0;
+  // A tap that ended before its answer came opens the keyboard anyway; this undoes that.
+  #tapAwaitingProbe = 0;
 
   constructor(opts: ViewerOptions) {
     this.canvas = opts.canvas;
@@ -132,6 +168,151 @@ export class Viewer {
     });
     if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
     return r.result?.value;
+  }
+
+  /**
+   * Focuses the hidden field the on-screen keyboard types into, from a user gesture or a phone
+   * shows no keyboard. The field sits at the point given, which the browser keeps in view.
+   */
+  showKeyboard(clientX?: number, clientY?: number): void {
+    const field = this.#keyboardField();
+    const box = this.canvas.getBoundingClientRect();
+    field.style.left = `${clientX ?? box.left + box.width / 2}px`;
+    field.style.top = `${clientY ?? box.top + box.height / 2}px`;
+    this.#resetKeyboard();
+    field.focus();
+  }
+
+  /** Puts the on-screen keyboard away, leaving keyboard focus on the canvas. */
+  hideKeyboard(): void {
+    if (this.#keyboard && document.activeElement === this.#keyboard) this.canvas.focus();
+  }
+
+  #keyboardField(): HTMLTextAreaElement {
+    if (this.#keyboard) return this.#keyboard;
+    const field = document.createElement("textarea");
+    // No suggestions or corrections: the field never holds the page's text, so they could only
+    // be wrong. 16px keeps iOS from zooming in on focus.
+    for (const [name, value] of Object.entries({
+      autocapitalize: "off",
+      autocomplete: "off",
+      autocorrect: "off",
+      spellcheck: "false",
+      tabindex: "-1",
+      "aria-label": "Typing into the page",
+    })) {
+      field.setAttribute(name, value);
+    }
+    Object.assign(field.style, {
+      position: "fixed",
+      width: "1px",
+      height: "1px",
+      padding: "0",
+      border: "0",
+      margin: "0",
+      opacity: "0",
+      resize: "none",
+      overflow: "hidden",
+      fontSize: "16px",
+      pointerEvents: "none",
+      caretColor: "transparent",
+    });
+    field.addEventListener("compositionstart", () => {
+      this.#composing = true;
+    });
+    field.addEventListener("compositionend", () => {
+      this.#composing = false;
+      this.#syncKeyboard();
+    });
+    field.addEventListener("input", () => this.#syncKeyboard());
+    field.addEventListener("blur", () => {
+      this.#composing = false;
+      for (const code of this.#forwardedKeys) this.#heldKeys.delete(code);
+      this.#forwardedKeys.clear();
+    });
+    // Text, Backspace and Enter arrive as edits to the field. Other keys from a hardware
+    // keyboard (arrows, Tab, Escape, shortcuts) go to the page as they are.
+    field.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
+      const chord = e.ctrlKey || e.metaKey;
+      if (chord && e.key.toLowerCase() === "v") return;
+      if (e.key === "Backspace" || e.key === "Enter") return;
+      if (!chord && [...e.key].length === 1) return;
+      e.preventDefault();
+      const k = keyParams(e);
+      this.#forwardedKeys.add(e.code);
+      this.#heldKeys.set(e.code, k.up);
+      this.#enqueue("Input.dispatchKeyEvent", k.down);
+      if (k.char) this.#enqueue("Input.dispatchKeyEvent", k.char);
+    });
+    field.addEventListener("keyup", (e) => {
+      if (!this.#forwardedKeys.delete(e.code)) return;
+      e.preventDefault();
+      this.#heldKeys.delete(e.code);
+      this.#enqueue("Input.dispatchKeyEvent", keyParams(e).up);
+    });
+    field.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const text = e.clipboardData?.getData("text/plain");
+      if (text) this.#enqueue("Input.insertText", { text });
+    });
+    // A keyboard that shrinks the viewport can cover the field being typed into.
+    window.visualViewport?.addEventListener("resize", () => {
+      if (document.activeElement !== field) return;
+      setTimeout(() => {
+        this.evaluate(`document.activeElement?.scrollIntoView?.({ block: "nearest" })`).catch(
+          () => undefined,
+        );
+      }, 300);
+    });
+    document.body.append(field);
+    this.#keyboard = field;
+    return field;
+  }
+
+  #resetKeyboard(): void {
+    const field = this.#keyboardField();
+    field.value = KEYBOARD_SENTINEL;
+    field.setSelectionRange(KEYBOARD_SENTINEL.length, KEYBOARD_SENTINEL.length);
+    this.#typed = KEYBOARD_SENTINEL;
+  }
+
+  // Replays the change since the last sync: Backspaces for what was removed, then the new
+  // text, with line breaks as Enter. This covers plain typing, autocomplete and composition.
+  #syncKeyboard(): void {
+    const field = this.#keyboard;
+    if (!field) return;
+    const value = field.value;
+    const before = this.#typed;
+    let same = 0;
+    while (same < value.length && same < before.length && value[same] === before[same]) same++;
+    // Never split a surrogate pair.
+    if (same > 0 && /[\uD800-\uDBFF]/.test(before[same - 1]!)) same--;
+    for (const _removed of before.slice(same)) this.#pressKey(BACKSPACE);
+    value
+      .slice(same)
+      .split("\n")
+      .forEach((text, line) => {
+        if (line > 0) this.#pressKey(ENTER);
+        if (text) this.#enqueue("Input.insertText", { text });
+      });
+    this.#typed = value;
+    // Mid-composition the IME owns the field; afterwards it goes back to its resting state.
+    if (!this.#composing && value !== KEYBOARD_SENTINEL) this.#resetKeyboard();
+  }
+
+  #pressKey({ text, ...key }: PressedKey): void {
+    const base = { ...key, modifiers: 0 };
+    this.#enqueue("Input.dispatchKeyEvent", { ...base, type: "rawKeyDown" });
+    if (text) {
+      this.#enqueue("Input.dispatchKeyEvent", {
+        ...base,
+        type: "char",
+        text,
+        unmodifiedText: text,
+      });
+    }
+    this.#enqueue("Input.dispatchKeyEvent", { ...base, type: "keyUp" });
   }
 
   /** Markup (starts with "<") replaces the document; anything else is a URL to navigate to. */
@@ -340,6 +521,17 @@ export class Viewer {
     cancelAnimationFrame(this.#fling);
     const at = { t: e.timeStamp, x: e.clientX, y: e.clientY };
     this.#touch = { id: e.pointerId, start: at, last: at, panning: false, samples: [at] };
+    const { x, y } = canvasPoint(this.canvas, e.clientX, e.clientY, this.#view);
+    const probe = ++this.#touchProbe;
+    this.#editableUnderTouch = undefined;
+    const settle = (editable: unknown): void => {
+      if (probe !== this.#touchProbe) return;
+      this.#editableUnderTouch = editable === true;
+      if (this.#tapAwaitingProbe === probe && editable !== true) this.hideKeyboard();
+      this.#tapAwaitingProbe = 0;
+    };
+    // A page between documents cannot answer; take that as nothing to type into.
+    this.evaluate(editableAt(x, y)).then(settle, () => settle(false));
   }
 
   #touchMove(e: PointerEvent): void {
@@ -363,6 +555,10 @@ export class Viewer {
     if (!touch || e.pointerId !== touch.id) return;
     this.#touch = undefined;
     if (!touch.panning) {
+      // Still inside the tap's user activation, which is the only time focus opens a keyboard.
+      if (this.#editableUnderTouch === false) this.hideKeyboard();
+      else this.showKeyboard(e.clientX, e.clientY);
+      if (this.#editableUnderTouch === undefined) this.#tapAwaitingProbe = this.#touchProbe;
       const { x, y } = canvasPoint(this.canvas, e.clientX, e.clientY, this.#view);
       this.#lastPoint = { x, y };
       const base = { x, y, modifiers: 0, clickCount: 1 };
@@ -439,8 +635,11 @@ export class Viewer {
     const canvas = this.canvas;
     canvas.style.touchAction = "none";
     canvas.addEventListener("pointerdown", (e) => {
-      canvas.focus();
+      // A touch keeps the on-screen keyboard up; its tap decides whether to put it away.
+      if (e.pointerType !== "touch" || document.activeElement !== this.#keyboard) canvas.focus();
       if (e.pointerType === "touch") {
+        // No emulated mousedown afterwards: it would focus the canvas over the keyboard field.
+        e.preventDefault();
         this.#touchDown(e);
         return;
       }

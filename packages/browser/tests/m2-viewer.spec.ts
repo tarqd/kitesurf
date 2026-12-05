@@ -257,6 +257,53 @@ test.describe("viewer canvas shows the page live and forwards input", () => {
     expect(await evaluate(page, "log.join()")).toBe("tap");
   });
 
+  test("a tap on a text field opens the keyboard, and typing on it reaches the page", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;background:#3366cc"><input id="f" style="position:absolute;left:100px;top:100px;width:300px;height:60px"
+        onkeydown="log.push(event.key)"><p style="position:absolute;left:100px;top:300px">text</p>${LOG}`,
+    );
+    await close(page, 600, 400, BLUE);
+    const box = (await page.locator("#screen").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const tap = async (x: number, y: number) => {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: box.x + x, y: box.y + y }],
+      });
+      await page.waitForTimeout(150);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    const typingField = () =>
+      page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+
+    await tap(200, 130);
+    await expect.poll(typingField).toBe("Typing into the page");
+    await expect.poll(() => evaluate(page, "document.activeElement?.id")).toBe("f");
+    await page.keyboard.insertText("hellp");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("o wörld 🪁");
+    await expect.poll(() => evaluate(page, "f.value")).toBe("hello wörld 🪁");
+    // An Android keyboard composes each word, revising it before it commits.
+    for (const text of [" ki", " kit", " kite"]) {
+      await cdp.send("Input.imeSetComposition", {
+        text,
+        selectionStart: text.length,
+        selectionEnd: text.length,
+      });
+    }
+    await cdp.send("Input.insertText", { text: " kites" });
+    await expect.poll(() => evaluate(page, "f.value")).toBe("hello wörld 🪁 kites");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("Backspace,Enter");
+
+    await tap(150, 320);
+    await expect.poll(typingField).toBe("");
+  });
+
   test("a click lands where the content box says, through a scaled border", async ({
     viewer: page,
   }) => {
