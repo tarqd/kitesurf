@@ -67,8 +67,10 @@ Engine-wide invariants. The owning code carries the detail; keep these in sync w
   boa inside the per-target PageScript isolate, in dev and production, never in the parent Worker.
   Only `KITESURF_NATIVE_EVAL=1` on a local workerd (`packages/engine-server`, the Docker image)
   changes this: the loaded workers get workerd's experimental native-eval flag, so the paths that
-  try V8 first (CDP evaluation, page `eval` and `new Function`) stay on V8. Cloudflare rejects the
-  flag.
+  try V8 first (CDP evaluation, page `eval` and the `Function` constructors) stay on V8, as do
+  they in the browser build's isolate frame, which allows `'unsafe-eval'`. Any source that may
+  `import()` (`routeDynamicImportToBoa`) still goes to boa, whose `import()` passes the script
+  gate; page workers have no boa, so it throws there. Cloudflare rejects the flag.
 - The CDP WebSocket bounds the session. `BrowserSession` (`cdp/connection.ts`) holds the browser
   state and `ClientConnection` its one socket, and the session ends when that socket closes. No
   Durable Object holds it and nothing persists across connections.
