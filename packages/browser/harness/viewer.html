@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>kitesurf viewer</title>
+<style>
+  body { font: 13px system-ui; margin: 8px; }
+  textarea { width: 800px; height: 48px; display: block; }
+  canvas { border: 1px solid #888; display: block; margin-top: 6px; outline: none; }
+</style>
+<textarea id="input" placeholder="https://example.com/ or <h1>html</h1>"></textarea>
+<button id="go">Go</button> <span id="status">starting</span>
+<canvas id="screen" width="800" height="600" tabindex="0"></canvas>
+<script type="module" src="/dist/viewer.js"></script>

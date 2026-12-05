@@ -1,0 +1,28 @@
+{
+  "name": "@kitesurf/browser",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Prototype port that runs the Kitesurf engine inside a web browser.",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "node scripts/build.mjs && playwright test",
+    "types": "tsc --noEmit && tsc --noEmit -p src/engine-host/tsconfig.json && tsc --noEmit -p proxy-worker/tsconfig.json"
+  },
+  "dependencies": {
+    "@kitesurf/dom-shim": "workspace:*",
+    "@kitesurf/jsrpc-types": "workspace:*",
+    "@kitesurf/page-renderer": "workspace:*",
+    "@kitesurf/page-script": "workspace:*",
+    "capnweb": "^0.13.1",
+    "es-module-lexer": "^2.1.0",
+    "kitesurf-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "esbuild": "^0.27.0",
+    "typescript": "^5.6.0"
+  }
+}

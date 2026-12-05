@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "ES2024.ArrayBuffer", "ESNext.Disposable", "DOM", "DOM.Iterable", "WebWorker.ImportScripts"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts", "playwright.config.ts"],
+  // The engine graph needs the Workers types; src/engine-host/tsconfig.json checks it.
+  "exclude": ["src/engine-host/**", "src/entries/engine-*.ts"]
+}
