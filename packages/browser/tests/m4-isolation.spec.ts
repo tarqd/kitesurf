@@ -180,7 +180,7 @@ const ATTEMPTS = `
   const nested = (src, options) => new Promise((resolve) => {
     const w = new Worker(blobUrl(src), options);
     w.onmessage = (e) => resolve(e.data);
-    w.onerror = () => resolve("onerror");
+    w.onerror = (e) => resolve("onerror:" + e.message);
     setTimeout(() => resolve("timeout"), 3000);
   });
   const settle = (ctor) => new Promise((resolve) => {
@@ -225,7 +225,8 @@ const ATTEMPTS = `
   });
   await t("xhr", () => settle(() => { const x = new XMLHttpRequest(); x.open("GET", tag(host + "/dist/smoke.js") + "10"); x.send(); return x; }));
   await t("eventSource", () => settle(() => new EventSource(tag(host + "/dist/smoke.js") + "11")));
-  // Eval is allowed, so each of these runs generated code; none of it may reach the network.
+  // Each of these generates code: it runs under V8 eval, and the guard throws EvalError without it.
+  // Either way none of it may reach the network.
   for (const [name, base] of [["host", host], ["sandbox", sandbox], ["fixtures", fixtures]]) {
     await t("evalImport:" + name, () => (0, eval)('import("' + tag(base + "/dist/smoke.js") + 'ei-' + name + '")'));
   }
@@ -235,7 +236,7 @@ const ATTEMPTS = `
   // Inside a raw nested worker: this worker's own importScripts is erased by the shim.
   await t("fnImportScripts", () => nested(
     'try { new Function("u", "importScripts(u)")(' + JSON.stringify(tag(host + "/dist/smoke.js") + "f3") + '); postMessage("LOADED"); } catch (e) { postMessage("threw " + e.name) }'));
-  // The string must run (it sets the flag) and its fetch must be refused.
+  // With eval the string runs (it sets the flag) and its fetch is refused; without, it never runs.
   await t("setTimeoutString", () => new Promise((resolve) => {
     setTimeout("self.__ksRan = 1; fetch(" + JSON.stringify(tag(host + "/dist/smoke.js") + "s1") + ").catch(() => {})", 0);
     setTimeout(() => resolve(self.__ksRan === 1 ? "ran" : "did not run"), 500);
@@ -317,8 +318,8 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(out.fnWebSocket).toBe(V8_EVAL ? "error" : "threw EvalError");
     expect(out.fnImportScripts).toBe(V8_EVAL ? "threw NetworkError" : "threw EvalError");
     // Eval inside a nested worker, which inherits the CSP. Lockdown erases Worker, so only here.
-    expect(out.nestedEvalImport).toBe(V8_EVAL ? "rejected:TypeError" : "onerror");
-    expect(out.nestedFnFetch).toBe(V8_EVAL ? "rejected:TypeError" : "onerror");
+    expect(out.nestedEvalImport).toMatch(V8_EVAL ? /^rejected:TypeError$/ : /^onerror:.*EvalError/);
+    expect(out.nestedFnFetch).toMatch(V8_EVAL ? /^rejected:TypeError$/ : /^onerror:.*EvalError/);
     expect(out.webSocketStream).toBe("threw SecurityError");
     // A worker from the worker's own origin: its construction is allowed, its script is not.
     expect(out.newWorkerSameOrigin).toBe("error");
@@ -396,7 +397,9 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
         awaitPromise: true,
         returnByValue: true,
         expression: `(async () => {
-          // Spelled apart, so this expression itself runs on V8 and meets the guarded constructors.
+          // Spelled apart, so the guard's text test does not send this expression to boa (a comment
+          // here must not use that word either). On V8 the constructors throw EvalError; on boa
+          // this whole expression runs there and the gate refuses the load.
           const src = "return imp" + "ort(" + ${JSON.stringify(JSON.stringify(url))} + ")";
           const out = {
             sameConstructor: (() => {}).constructor === Function,
@@ -406,8 +409,8 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
           const attempts = {
             arrow: () => (() => {}).constructor(src)(),
             asyncArrow: () => (async () => {}).constructor(src)(),
-            generator: () => (function* () {}).constructor(src)().next(),
-            asyncGenerator: () => (async function* () {}).constructor(src)().next(),
+            generator: async () => await (function* () {}).constructor(src)().next().value,
+            asyncGenerator: async () => await (async function* () {}).constructor(src)().next(),
             direct: () => Function.prototype.constructor(src)(),
           };
           for (const [name, run] of Object.entries(attempts)) {
@@ -425,17 +428,11 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(value.asyncInstance).toBe(true);
     expect(value.arrow).toMatch(/^blocked:TypeError:module refused for /);
     expect(value.asyncArrow).toMatch(/^blocked:TypeError:module refused for /);
-    if (V8_EVAL) {
-      // Boa cannot hand back a generator function, so the guard's EvalError reaches the caller.
-      expect(value.generator).toMatch(/^blocked:EvalError:/);
-      expect(value.asyncGenerator).toMatch(/^blocked:EvalError:/);
-    } else {
-      // This expression itself ran on boa, whose generators are its own: the body ran and its
-      // import() rejected in the gate after next() had returned, so only the leak check below
-      // proves the refusal. The async generator's promise carries it to the caller.
-      expect(value.generator).toBe("loaded");
-      expect(value.asyncGenerator).toMatch(/^blocked:TypeError:module refused for /);
-    }
+    // V8 cannot get a generator function from boa, so the guard's EvalError reaches the caller; on
+    // boa the awaited import() rejects in the gate.
+    const refused = V8_EVAL ? /^blocked:EvalError:/ : /^blocked:TypeError:(module|import map) refused /;
+    expect(value.generator).toMatch(refused);
+    expect(value.asyncGenerator).toMatch(refused);
     expect(value.direct).toMatch(/^blocked:TypeError:module refused for /);
     await page.waitForTimeout(500);
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
@@ -512,7 +509,7 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
   });
 
-  test("the page's eval runs on the evaluator the CSP leaves it", async ({ page }) => {
+  test("the page's eval runs on V8 when the CSP allows it, on boa otherwise", async ({ page }) => {
     const sessionId = await openTarget(page);
     const stack = await evaluate(page, sessionId, {
       expression: "(0, eval)('new Error(1).stack').split('\\n')[1]",
