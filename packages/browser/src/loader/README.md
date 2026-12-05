@@ -32,10 +32,9 @@ boundary is the CSP the isolate host document applies (a credentialless iframe o
 `src/isolate-host`),
 `default-src 'none'; script-src blob: 'sha256-…' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:`
 (`scripts/serve.mjs` drops `'unsafe-eval'` under `KS_ISOLATE_EVAL=0`, and page eval then runs on
-boa). The shim also
-erases the same-origin state workers of that frame would share (`indexedDB`, `caches`,
-`BroadcastChannel`, `navigator.locks`, `navigator.storage`) in the locked modes. Not covered by the
-lockdown, so CSP-only: a native `import()` of a URL in code the lexer could not rewrite.
+boa). The shim also erases the same-origin state workers of that frame would share (`indexedDB`,
+`caches`, `BroadcastChannel`, `navigator.locks`, `navigator.storage`) in the locked modes. Not
+covered by the lockdown, so CSP-only: a native `import()` of a URL in code the lexer could not rewrite.
 
 ## Out of scope
 
