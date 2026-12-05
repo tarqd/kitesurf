@@ -1,0 +1,27 @@
+{
+  // The public demo at kiteloop.tarq.space: the engine runs in the visitor's browser, and this
+  // Worker serves its files and proxies its network requests. Build the site first with
+  // `node demo/build.mjs` (from packages/browser), then `wrangler deploy -c demo/wrangler.jsonc`.
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "kiteloop",
+  "main": "worker.ts",
+  "compatibility_date": "2026-09-11",
+  // Proxied fetches go through the public front door; private destinations are refused.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "routes": [{ "pattern": "kiteloop.tarq.space", "custom_domain": true }],
+  "assets": {
+    "directory": ".site",
+    "binding": "ASSETS",
+    // Only the proxy runs the script; every other path is a static file.
+    "run_worker_first": ["/__ks_proxy"],
+  },
+  "vars": {
+    "ALLOW_ORIGIN": "https://kiteloop.tarq.space",
+  },
+  // Per client IP. A page load is one proxied request per subresource, so this is generous.
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "4207", "simple": { "limit": 300, "period": 60 } },
+  ],
+  "limits": { "cpu_ms": 30000 },
+  "observability": { "enabled": true },
+}

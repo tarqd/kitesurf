@@ -1,0 +1,149 @@
+<!--
+Copyright (c) 2026 Chris Tarquini
+Licensed under the Apache 2.0 license found in the LICENSE file or at:
+https://opensource.org/licenses/Apache-2.0
+-->
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kiteloop: a browser engine in your browser</title>
+    <meta
+      name="description"
+      content="Kitesurf, a browser engine compiled to WebAssembly, rendering pages inside your tab."
+    />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --panel: #ffffff;
+        --ink: #1b1f24;
+        --muted: #5b6470;
+        --line: #d8dde3;
+        --accent: #f38020;
+        --error: #c62828;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111418;
+          --panel: #1a1f25;
+          --ink: #e8eaed;
+          --muted: #9aa3ad;
+          --line: #2c333b;
+        }
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: grid;
+        grid-template-rows: auto auto 1fr auto;
+        font: 14px/1.4 system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--ink);
+      }
+      header {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        padding: 12px 16px 4px;
+      }
+      header h1 { font-size: 18px; margin: 0; }
+      header h1 span { color: var(--accent); }
+      header p { margin: 0; color: var(--muted); }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 8px 16px;
+      }
+      form { display: flex; flex: 1 1 420px; gap: 8px; }
+      input, textarea, button {
+        font: inherit;
+        color: inherit;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+      input { flex: 1; padding: 8px 12px; }
+      button { padding: 8px 14px; cursor: pointer; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .examples { display: flex; flex-wrap: wrap; gap: 6px; }
+      .examples button { padding: 4px 10px; font-size: 13px; }
+      main {
+        display: grid;
+        grid-template-columns: minmax(260px, 30%) 1fr;
+        gap: 12px;
+        padding: 0 16px 12px;
+        min-height: 0;
+      }
+      .editor { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+      .editor textarea {
+        flex: 1;
+        padding: 10px;
+        resize: none;
+        font: 12px/1.5 ui-monospace, monospace;
+      }
+      #stage {
+        position: relative;
+        min-height: 0;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+      }
+      #screen { display: block; outline: none; }
+      #status { color: var(--muted); }
+      #status[data-kind="busy"]::before { content: "⏳ "; }
+      #status[data-kind="error"] { color: var(--error); }
+      footer { padding: 6px 16px 10px; color: var(--muted); font-size: 12px; }
+      footer a { color: inherit; }
+      @media (max-width: 800px) {
+        main { grid-template-columns: 1fr; grid-template-rows: 200px 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Kite<span>loop</span></h1>
+      <p>
+        A browser engine (Kitesurf: Blitz, Stylo, Taffy and Parley in WebAssembly) running inside
+        this tab.
+      </p>
+    </header>
+    <div class="bar">
+      <form id="address-form">
+        <input
+          id="address"
+          type="text"
+          placeholder="Enter a URL, e.g. example.com"
+          spellcheck="false"
+        />
+        <button class="primary" type="submit">Go</button>
+      </form>
+      <div class="examples">
+        <button data-url="https://example.com/">example.com</button>
+        <button data-url="https://www.rust-lang.org/">rust-lang.org</button>
+        <button data-url="https://lobste.rs/">Lobsters</button>
+        <button data-url="https://news.ycombinator.com/">Hacker News</button>
+        <button data-url="https://todomvc.com/examples/react/dist/">TodoMVC React</button>
+      </div>
+      <span id="status" data-kind="busy">Loading…</span>
+    </div>
+    <main>
+      <div class="editor">
+        <textarea id="html" spellcheck="false" aria-label="HTML to render"></textarea>
+        <button id="render">Render HTML →</button>
+      </div>
+      <div id="stage"><canvas id="screen" tabindex="0" aria-label="Rendered page"></canvas></div>
+    </main>
+    <footer>
+      Pages are parsed, styled, laid out and painted locally; their JavaScript runs in Web Workers.
+      Network requests go through this site's proxy. A proof of concept: expect gaps.
+      <a href="https://github.com/tarqd/kitesurf">Source</a>
+    </footer>
+    <script type="module" src="/dist/demo.js"></script>
+  </body>
+</html>
