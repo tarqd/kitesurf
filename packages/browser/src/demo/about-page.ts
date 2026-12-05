@@ -45,9 +45,8 @@ export const ABOUT_HTML = `<!doctype html>
   <h1>This is <span>Kiteloop</span>.<br>Kitesurf, in your browser.</h1>
   <p class="lede">
     <b>Kitesurf</b> is an experimental browser engine built to run on Cloudflare Workers.
-    Kiteloop brings it into this tab: the engine is compiled to WebAssembly and runs right
-    here, parsing, styling, laying out and painting this page and every page you open. What
-    you see is a stream of frames it paints onto a canvas.
+    Kiteloop compiles it to wasm and runs it in <em>your browser</em>. That's right: it's a
+    browser engine in your browser. Why? Because someone had to.
   </p>
 
   <h2>How it works</h2>
