@@ -137,6 +137,8 @@
     "input-navigation-reply.e2e.test.ts",
     "input-reply-origin.e2e.test.ts",
     "input-switch-reflection.e2e.test.ts",
+    "inserted-script-bake.e2e.test.ts",
+    "inserted-script-cap.e2e.test.ts",
     "inserted-script-cors.e2e.test.ts",
     "inserted-script-cross-origin.e2e.test.ts",
     "inserted-script-globals.e2e.test.ts",
