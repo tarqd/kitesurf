@@ -308,6 +308,39 @@ const normalizeBlockedCodegen = function (): void {
   });
 };
 
+// PageScript imports baked modules via `new AsyncFunction("spec", "return await import(spec);")`,
+// whose native import() cannot see the module map and which CSP blocks. This answers that idiom
+// with a module-map resolver once, before page JS runs, then restores the native constructor so
+// page code never gets the resolver. Every other body goes to the native constructor.
+const routeDynamicImportIdiom = function (): void {
+  const proto = Object.getPrototypeOf(async function () {});
+  const Previous = proto.constructor as new (...args: string[]) => unknown;
+  const resolve = __ksDI("");
+  const Patched = function (this: unknown, ...args: string[]): unknown {
+    if (
+      args.length === 2 &&
+      args[0] === "spec" &&
+      /^return await import\(spec\);?$/.test(args[1]!)
+    ) {
+      Object.defineProperty(proto, "constructor", {
+        value: Previous,
+        writable: true,
+        configurable: true,
+      });
+      return async (spec: unknown): Promise<unknown> => await resolve(spec);
+    }
+    return Reflect.construct(Previous, args);
+  };
+  Object.defineProperty(Patched, "name", { value: Previous.name, configurable: true });
+  Object.defineProperty(Patched, "length", { value: 1, configurable: true });
+  Object.defineProperty(Patched, "prototype", { value: proto });
+  Object.defineProperty(proto, "constructor", {
+    value: Patched,
+    writable: true,
+    configurable: true,
+  });
+};
+
 // A worker that is not a secure context lacks crypto.randomUUID and crypto.subtle. The isolate
 // host's frame is one (https, or localhost in development), so this only backs up a loader used
 // from an insecure page; randomUUID has a faithful fallback, subtle has none.
@@ -533,6 +566,7 @@ export const __ksStart = async function (
   eraseEverywhere("cancelAnimationFrame");
   makeInheritedAccessorsWritable();
   normalizeBlockedCodegen();
+  routeDynamicImportIdiom();
   polyfillRandomUUID();
 
   const transport = new PortTransport(message.port);
