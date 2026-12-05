@@ -44,9 +44,9 @@ export const ABOUT_HTML = `<!doctype html>
   <span class="badge">about:kiteloop</span>
   <h1>This is <span>Kiteloop</span>.<br>A browser for your browser.</h1>
   <p class="lede">
-    <b>Kitesurf</b> is an experimental browser engine built to run on Cloudflare Workers.
-    Kiteloop compiles it to wasm and runs it in <em>your browser</em>. That's right: it's a
-    browser engine in your browser. Why? Because someone had to.
+    Kiteloop takes <b>Kitesurf</b>, an experimental browser engine built to run on Cloudflare
+    Workers, compiles it to wasm and runs it in <em>your browser</em>. That's right: a browser
+    engine, in your browser. Why? Because someone had to.
   </p>
 
   <h2>How it works</h2>
