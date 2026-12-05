@@ -153,18 +153,8 @@ export const startupInputSnapshot = {
     : [],
 };
 
-let dynamicImport: ((spec: string) => Promise<Record<string, unknown>>) | null = null;
-
-try {
-  const AsyncFunctionConstructor = (async () => {}).constructor as new (
-    ...args: string[]
-  ) => (spec: string) => Promise<Record<string, unknown>>;
-  dynamicImport = new AsyncFunctionConstructor("spec", "return await import(spec);");
-} catch {
-  dynamicImport = null;
-}
-
+// A static import(spec) so the browser loader's module rewrite sees it and resolves the specifier
+// against its module map. A runtime-generated import() would resolve against a blob: base there.
 export function importModule(spec: string): Promise<Record<string, unknown>> {
-  if (!dynamicImport) throw new TypeError("dynamic import() is unavailable");
-  return dynamicImport(spec);
+  return import(spec);
 }
