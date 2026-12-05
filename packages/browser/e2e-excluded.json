@@ -1,0 +1,21 @@
+{
+  "comment": "Engine e2e files that test Workers-only or boa-internal behaviour; they do not apply to the browser port and the runner skips them unless named with --files or --include-excluded. A pattern matches the file name before .e2e.test.ts; * matches any run of characters.",
+  "excluded": [
+    {
+      "pattern": "boa-*",
+      "reason": "Tests the boa interpreter's heap, stack format and intrinsics. The browser port runs page code on V8, or on boa only inside the CSP-confined isolate host, whose internals these probe."
+    },
+    {
+      "pattern": "bridge-*",
+      "reason": "Tests the V8-to-boa object bridge (identity pins, proxies, heal-at-entry), which exists only where page eval runs on boa."
+    },
+    {
+      "pattern": "native-eval",
+      "reason": "Tests workerd's experimental native-eval flag (KITESURF_NATIVE_EVAL on a local workerd); a browser worker always has V8 eval and has no such flag."
+    },
+    {
+      "pattern": "keyboard-scroll",
+      "reason": "Keyboard scroll step sizes follow the terminal (tty) UA styles; the browser port does not run the tty renderer."
+    }
+  ]
+}

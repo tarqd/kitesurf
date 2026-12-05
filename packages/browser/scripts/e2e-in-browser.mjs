@@ -4,9 +4,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Runs engine e2e files against the in-browser engine: builds, serves the harness, starts the Node
-// CDP bridge to Chromium and runs vitest with `cloudflare:test` shimmed to it. Options:
-// --filter <substring> (repeatable) | --files a,b | --allowlist   which files to run
-// --shard i/n  --no-build  --no-fixtures  --port N  --timeout MS  --json PATH  --write-allowlist
+// CDP bridge to Chromium and runs vitest with `cloudflare:test` shimmed to it. Files: --filter
+// <substring> (repeatable), --files a,b or --allowlist. Also --shard i/n --include-excluded
+// --no-build --no-fixtures --port N --timeout MS --json PATH --write-allowlist
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -20,6 +20,18 @@ import { startFixturesServer } from "../e2e-bridge/fixtures-server.mjs";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const E2E_DIR = resolve(ROOT, "../engine/test/e2e");
 const ALLOWLIST = join(ROOT, "e2e-allowlist.json");
+// Files that do not apply to the browser port (e2e-excluded.json): skipped unless named in --files
+// or --include-excluded is given.
+const EXCLUDED = JSON.parse(readFileSync(join(ROOT, "e2e-excluded.json"), "utf8")).excluded.map(
+  ({ pattern }) =>
+    new RegExp(
+      `^${pattern
+        .split("*")
+        .map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+        .join(".*")}$`,
+    ),
+);
+const isExcluded = (file) => EXCLUDED.some((re) => re.test(file.replace(/\.e2e\.test\.ts$/, "")));
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -39,6 +51,12 @@ else {
   process.exit(2);
 }
 files = files.filter((f) => all.includes(f));
+if (!option("files") && !flag("include-excluded")) {
+  const skipped = files.filter(isExcluded);
+  files = files.filter((f) => !isExcluded(f));
+  if (skipped.length > 0)
+    console.log(`skipping ${skipped.length} excluded files (e2e-excluded.json)`);
+}
 // --shard i/n runs every n-th file, so n runners on separate ports split a long list.
 const [shard, shards] = (option("shard") ?? "0/1").split("/").map(Number);
 files = files.filter((_, i) => i % shards === shard);
