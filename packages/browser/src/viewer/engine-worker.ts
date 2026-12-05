@@ -14,8 +14,14 @@ export interface EngineConnection {
   close(): void;
 }
 
-/** Resolves once the worker has announced readiness and received its end of the channel. */
-export async function startEngineWorker(workerUrl: string): Promise<EngineConnection> {
+/**
+ * Resolves once the worker has announced readiness and received its end of the channel.
+ * `connect` fields (proxyUrl, ...) ride on the connect message for the worker's entry to read.
+ */
+export async function startEngineWorker(
+  workerUrl: string,
+  connect: Record<string, unknown> = {},
+): Promise<EngineConnection> {
   const worker = new Worker(workerUrl, { type: "module" });
   const workerErrors: string[] = [];
   const channel = new MessageChannel();
@@ -46,7 +52,7 @@ export async function startEngineWorker(workerUrl: string): Promise<EngineConnec
     const onMessage = function (ev: MessageEvent): void {
       if (ev.data?.type !== "ready") return;
       worker.removeEventListener("message", onMessage);
-      worker.postMessage({ type: "connect" }, [channel.port2]);
+      worker.postMessage({ ...connect, type: "connect" }, [channel.port2]);
       resolve();
     };
     worker.addEventListener("message", onMessage);

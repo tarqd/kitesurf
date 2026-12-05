@@ -13,8 +13,17 @@ interface DedicatedScope {
 }
 const scope: DedicatedScope = Reflect.get(globalThis, "self");
 
+// The page may add fetch-proxy options to its connect message; without them egress is `fetch`.
+interface ConnectMessage {
+  proxyUrl?: string;
+  proxyToken?: string;
+  allowPrivateNetwork?: boolean;
+}
+
 scope.addEventListener("message", (event) => {
   const port = event.ports[0];
-  if (port) startEngineHost(port);
+  if (!port) return;
+  const message: ConnectMessage = event.data ?? {};
+  startEngineHost(port, message);
 });
 scope.postMessage({ type: "ready" });

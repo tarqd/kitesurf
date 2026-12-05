@@ -11,6 +11,7 @@ import { BrowserWorkerLoader } from "browser-worker-loader";
 import { createRemoteSpawner } from "../isolate-host/client.ts";
 import { cast } from "./env-base.ts";
 import { createProxyOutbound, installUnguardedRequest } from "../proxy/client.ts";
+import type { ExternalOutbound } from "../../../engine/src/eval/external-outbound.ts";
 
 export interface EngineHostOptions {
   /** Base URL of the fetch proxy. Unset, the engine's egress is the worker's own `fetch`. */
@@ -52,6 +53,17 @@ function bundleWasm() {
   };
 }
 
+// The proxy fetches http(s) only. A data: or blob: URL names bytes already in this worker, so the
+// worker's own fetch answers it and the proxy never sees it.
+function localSchemesBypass(proxied: ExternalOutbound): ExternalOutbound {
+  return {
+    fetch(request: Request): Promise<Response> {
+      const { protocol } = new URL(request.url);
+      return protocol === "data:" || protocol === "blob:" ? fetch(request) : proxied.fetch(request);
+    },
+  };
+}
+
 export function startEngineHost(
   port: MessagePort,
   options: EngineHostOptions = {},
@@ -76,7 +88,12 @@ export function startEngineHost(
   const { session } = createTransportSession(messagePortTransport(port), env, ctx, {
     url: "https://kitesurf.invalid/devtools/browser",
     ...(proxyUrl
-      ? { host: { egress: () => createProxyOutbound({ proxyUrl, token: options.proxyToken }) } }
+      ? {
+          host: {
+            egress: () =>
+              localSchemesBypass(createProxyOutbound({ proxyUrl, token: options.proxyToken })),
+          },
+        }
       : {}),
   });
   return session;

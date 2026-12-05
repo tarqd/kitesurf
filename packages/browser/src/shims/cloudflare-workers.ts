@@ -432,6 +432,22 @@ const abortReason = function (signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 };
 
+// PageScript's x-kitesurf-* headers carry a request's mode, credentials and attribution. A browser
+// Request in mode "no-cors" silently drops every non-safelisted header; workerd's ignores the
+// mode. This Request builds a no-cors request as "cors", so the engine sees all of its headers.
+const installModeAgnosticRequest = function (): void {
+  const NativeRequest: typeof Request = Reflect.get(scope, "Request");
+  const ModeAgnosticRequest = class Request extends NativeRequest {
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      super(input, init?.mode === "no-cors" ? { ...init, mode: "cors" } : init);
+    }
+  };
+  Object.defineProperty(ModeAgnosticRequest, Symbol.hasInstance, {
+    value: (value: unknown): boolean => value instanceof NativeRequest,
+  });
+  replaceEverywhere("Request", ModeAgnosticRequest, false);
+};
+
 const makeRoutedFetch = function (parent: ParentApi) {
   let seq = 0;
   return async function fetch(input: RequestInfo | URL, reqInit?: RequestInit): Promise<Response> {
@@ -516,6 +532,7 @@ export const __ksStart = async function (
           };
     replaceEverywhere("fetch", locked, true);
   }
+  installModeAgnosticRequest();
   startHeartbeat(message.heartbeatMs);
 
   Object.assign(env, await parent.getEnv());

@@ -120,7 +120,23 @@ const logRequest = (label, req) => {
   if (requestLog.length > 10_000) requestLog.shift();
 };
 
-const guardedFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE });
+// KS_PROXY_UPSTREAM_ORIGIN (e2e runner only) sends every proxied request to one local origin, the
+// way the Workers e2e engine's outbound is its own fixtures worker, whatever host the page names.
+// The original origin travels in x-ks-original-origin and the Host header stays the page's.
+const UPSTREAM_ORIGIN = process.env.KS_PROXY_UPSTREAM_ORIGIN;
+const upstreamFetch = createGuardedFetch({ allowPrivate: ALLOW_PRIVATE });
+const guardedFetch = UPSTREAM_ORIGIN
+  ? (input, init = {}) => {
+      const target = new URL(input);
+      const headers = new Headers(init.headers);
+      headers.set("x-ks-original-origin", target.origin);
+      headers.set("host", target.host);
+      return upstreamFetch(new URL(target.pathname + target.search, UPSTREAM_ORIGIN).href, {
+        ...init,
+        headers,
+      });
+    }
+  : upstreamFetch;
 
 // Runs the proxy handler on a Node request and streams its response, ending the upstream fetch
 // when the client goes away.

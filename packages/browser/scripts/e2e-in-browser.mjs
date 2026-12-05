@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startBridge } from "../e2e-bridge/bridge.mjs";
 import { loadFixturesApp } from "../e2e-bridge/fixtures-app.mjs";
+import { startFixturesServer } from "../e2e-bridge/fixtures-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const E2E_DIR = resolve(ROOT, "../engine/test/e2e");
@@ -61,20 +62,34 @@ if (!flag("no-build")) {
   if (code !== 0) process.exit(code);
 }
 
-const server = spawn("node", [join(ROOT, "scripts/serve.mjs")], {
-  env,
-  cwd: ROOT,
-  stdio: ["ignore", "ignore", "inherit"],
-});
 let bridge;
+let server;
+let fixturesServer;
 const cleanup = async () => {
   await bridge?.close().catch(() => undefined);
-  server.kill();
+  server?.kill();
+  await fixturesServer?.close().catch(() => undefined);
 };
 process.on("SIGINT", () => cleanup().finally(() => process.exit(130)));
 
 let exitCode = 0;
 try {
+  // Fixtures are a real loopback origin; the harness's fetch proxy sends every upstream request
+  // there (any host name, as the Workers e2e engine's outbound does), so Cookie, Referer and
+  // Sec-Fetch-* reach the app and no CORS headers are added on its behalf.
+  fixturesServer = flag("no-fixtures")
+    ? undefined
+    : await startFixturesServer(await loadFixturesApp(dist));
+  server = spawn("node", [join(ROOT, "scripts/serve.mjs")], {
+    env: {
+      ...env,
+      ...(fixturesServer
+        ? { KS_PROXY_UPSTREAM_ORIGIN: fixturesServer.origin, KS_PROXY_ALLOW_PRIVATE: "1" }
+        : {}),
+    },
+    cwd: ROOT,
+    stdio: ["ignore", "ignore", "inherit"],
+  });
   for (let i = 0; i < 100; i++) {
     const ok = await fetch(`http://127.0.0.1:${port}/__health`).then(
       (r) => r.ok,
@@ -83,8 +98,7 @@ try {
     if (ok) break;
     await new Promise((r) => setTimeout(r, 100));
   }
-  const fixtures = flag("no-fixtures") ? undefined : await loadFixturesApp(dist);
-  bridge = await startBridge({ harnessUrl: `http://127.0.0.1:${port}`, port: port + 3, fixtures });
+  bridge = await startBridge({ harnessUrl: `http://127.0.0.1:${port}`, port: port + 3 });
   const report = option("json") ?? join(mkdtempSync(join(tmpdir(), "ks-e2e-")), "report.json");
   const vitestBin = resolve(ROOT, "../engine/node_modules/.bin/vitest");
   await run(
