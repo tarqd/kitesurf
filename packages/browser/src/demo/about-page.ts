@@ -42,21 +42,22 @@ export const ABOUT_HTML = `<!doctype html>
 </style>
 <main>
   <span class="badge">about:kiteloop</span>
-  <h1>A browser engine,<br><span>inside your browser.</span></h1>
+  <h1>This is <span>Kiteloop</span>.<br>Kitesurf, in your browser.</h1>
   <p class="lede">
-    This page, and every page you open here, is parsed, styled, laid out and painted by
-    <b>Kitesurf</b>: an experimental browser engine compiled to WebAssembly and running
-    in this tab. What you see is a stream of frames it paints onto a canvas.
+    <b>Kitesurf</b> is an experimental browser engine built to run on Cloudflare Workers.
+    Kiteloop brings it into this tab: the engine is compiled to WebAssembly and runs right
+    here, parsing, styling, laying out and painting this page and every page you open. What
+    you see is a stream of frames it paints onto a canvas.
   </p>
 
   <h2>How it works</h2>
   <div class="steps">
     <div class="step"><span class="n">1</span><b>The engine</b>
       <p>Kitesurf is built on Blitz: html5ever parses, Stylo (Firefox's CSS engine) styles,
-      Taffy lays out, Parley shapes text and vello paints. It is written in Rust and
-      normally runs on Cloudflare Workers.</p></div>
+      Taffy lays out, Parley shapes text and vello paints, all of it
+      written in Rust.</p></div>
     <div class="step"><span class="n">2</span><b>In your tab</b>
-      <p>Here the same engine runs in a Web Worker. Each page's JavaScript runs in its own
+      <p>Kiteloop runs the same engine in a Web Worker. Each page's JavaScript runs in its own
       worker too, behind a DOM the engine provides.</p></div>
     <div class="step"><span class="n">3</span><b>Frames and input</b>
       <p>The window you are looking at speaks the Chrome DevTools Protocol to the engine: it
@@ -85,7 +86,7 @@ export const ABOUT_HTML = `<!doctype html>
   </ul>
 
   <footer>
-    Kitesurf is open source. This demo's code is at
+    Kitesurf is open source. Kiteloop's code is at
     <a href="https://github.com/tarqd/kitesurf">github.com/tarqd/kitesurf</a>.
   </footer>
 </main>
