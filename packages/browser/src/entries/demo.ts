@@ -331,6 +331,8 @@ byId("reload").addEventListener("click", () => {
 toggleEditor.addEventListener("click", () => {
   setEditor(!document.body.classList.contains("editing"));
 });
+// A fallback for a field the tap did not recognise; it must be a click, or no keyboard shows.
+byId("show-keyboard").addEventListener("click", () => viewer?.showKeyboard());
 byId("close-editor").addEventListener("click", () => setEditor(false));
 byId("render").addEventListener("click", () => renderMarkup(html.value));
 for (const el of document.querySelectorAll<HTMLButtonElement>(".bookmarks button")) {

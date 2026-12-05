@@ -120,6 +120,8 @@ export class Viewer {
   #touchProbe = 0;
   // A tap that ended before its answer came opens the keyboard anyway; this undoes that.
   #tapAwaitingProbe = 0;
+  // Where the last tap ended, until its click event decides about the keyboard.
+  #tapPoint: { clientX: number; clientY: number } | undefined;
 
   constructor(opts: ViewerOptions) {
     this.canvas = opts.canvas;
@@ -555,10 +557,7 @@ export class Viewer {
     if (!touch || e.pointerId !== touch.id) return;
     this.#touch = undefined;
     if (!touch.panning) {
-      // Still inside the tap's user activation, which is the only time focus opens a keyboard.
-      if (this.#editableUnderTouch === false) this.hideKeyboard();
-      else this.showKeyboard(e.clientX, e.clientY);
-      if (this.#editableUnderTouch === undefined) this.#tapAwaitingProbe = this.#touchProbe;
+      this.#tapPoint = { clientX: e.clientX, clientY: e.clientY };
       const { x, y } = canvasPoint(this.canvas, e.clientX, e.clientY, this.#view);
       this.#lastPoint = { x, y };
       const base = { x, y, modifiers: 0, clickCount: 1 };
@@ -651,6 +650,16 @@ export class Viewer {
         // The pointer is already gone; the release path still runs.
       }
       this.#syncButtons(e);
+    });
+    // The tap's click is the last event of a tap and one every mobile browser lets open the
+    // keyboard; iOS ignores a focus from pointerup, and the field it focused then stays mute.
+    canvas.addEventListener("click", () => {
+      const tap = this.#tapPoint;
+      this.#tapPoint = undefined;
+      if (!tap) return;
+      if (this.#editableUnderTouch === false) this.hideKeyboard();
+      else this.showKeyboard(tap.clientX, tap.clientY);
+      if (this.#editableUnderTouch === undefined) this.#tapAwaitingProbe = this.#touchProbe;
     });
     canvas.addEventListener("pointermove", (e) => {
       if (e.pointerType === "touch") return this.#touchMove(e);
