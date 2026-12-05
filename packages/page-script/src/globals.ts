@@ -35,7 +35,7 @@ import {
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { fetchGatedJsonModule, fetchGatedModuleSource } from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
-import { routeDynamicImportToBoa } from "./eval-helpers.ts";
+import { installGuardedEval, installGuardedFunctionConstructors } from "./eval-guard.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
@@ -411,30 +411,7 @@ export function installGlobals(
   }
   if (!functionPatched) {
     functionPatched = true;
-    const NativeFunction = globalThis.Function;
-    const Patched: any = function (this: any, ...args: any[]) {
-      try {
-        routeDynamicImportToBoa(args.map(String).join(","));
-        return NativeFunction.apply(this, args);
-      } catch (e: any) {
-        if (
-          e &&
-          e.name === "EvalError" &&
-          typeof e.message === "string" &&
-          e.message.includes("Code generation from strings disallowed")
-        ) {
-          const body = args.length ? String(args[args.length - 1]) : "";
-          const params = args.slice(0, -1).map(String).join(",");
-          const generatedFunction = ks_eval_page("(function(" + params + "){" + body + "})");
-          if (typeof generatedFunction === "function") return generatedFunction;
-        }
-        throw e;
-      }
-    };
-    Patched.prototype = NativeFunction.prototype;
-    Object.defineProperty(Patched, "name", { value: "Function", configurable: true });
-    Object.defineProperty(Patched, "length", { value: 1, configurable: true });
-    ksGlobal.Function = Patched;
+    installGuardedFunctionConstructors(ks_eval_page);
   }
   // Forward the call receiver; construction uses Boa's separate [[Construct]] path.
   if (!ksInternals.wrapBoaFunction) {
@@ -545,24 +522,7 @@ export function installGlobals(
   }
   if (!evalPatched) {
     evalPatched = true;
-    const nativeEval = globalThis.eval;
-    globalThis.eval = function (src: unknown): unknown {
-      if (typeof src !== "string") return src;
-      try {
-        routeDynamicImportToBoa(src);
-        return nativeEval(src);
-      } catch (e: any) {
-        if (
-          e &&
-          e.name === "EvalError" &&
-          typeof e.message === "string" &&
-          e.message.includes("Code generation from strings disallowed")
-        ) {
-          return ks_eval_page(src);
-        }
-        throw e;
-      }
-    };
+    installGuardedEval(ks_eval_page);
   }
   if (doc && win) {
     globalThis.document = doc;

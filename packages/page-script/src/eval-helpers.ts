@@ -9,19 +9,13 @@ import { ks_eval_cdp, ks_eval_cdp_in_frame } from "./wasm-glue.js";
 import type { EvalResult } from "@kitesurf/jsrpc-types/page-script";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
 import type { DomRect, ShimElement } from "./types.ts";
+import { routeDynamicImportToBoa } from "./eval-guard.ts";
 
 // Native eval runs where the engine grants it (KITESURF_NATIVE_EVAL); elsewhere workerd's
 // code-generation EvalError falls back to Boa.
 const NATIVE_INDIRECT_EVAL: (source: string) => unknown = globalThis.eval;
 
-// Native eval's import() bypasses __ks_import and its script-gate policy (SRI, page CSP, mixed
-// content, loopback). Source that may contain one throws the error that selects Boa, whose
-// import() goes through the gate. A conservative text test: false positives only cost speed.
-export const routeDynamicImportToBoa = function (source: string): void {
-  if (/\bimport\b/.test(source)) {
-    throw new EvalError("Code generation from strings disallowed for this context");
-  }
-};
+export { routeDynamicImportToBoa };
 
 export const AsyncFunction = (async () => {}).constructor as new (
   ...args: string[]
