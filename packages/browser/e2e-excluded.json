@@ -12,10 +12,6 @@
     {
       "pattern": "native-eval",
       "reason": "Tests workerd's experimental native-eval flag (KITESURF_NATIVE_EVAL on a local workerd); a browser worker always has V8 eval and has no such flag."
-    },
-    {
-      "pattern": "keyboard-scroll",
-      "reason": "Keyboard scroll step sizes follow the terminal (tty) UA styles; the browser port does not run the tty renderer."
     }
   ]
 }

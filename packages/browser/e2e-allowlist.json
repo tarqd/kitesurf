@@ -146,6 +146,7 @@
     "inserted-script.e2e.test.ts",
     "inset-box-shadow.e2e.test.ts",
     "intersection-observer.e2e.test.ts",
+    "keyboard-scroll.e2e.test.ts",
     "label-svg-content-activation.e2e.test.ts",
     "late-timer-image-load.e2e.test.ts",
     "lazy-load-event.e2e.test.ts",
@@ -251,5 +252,9 @@
     "window-onerror-arguments.e2e.test.ts",
     "window-page-functions.e2e.test.ts",
     "xhr-event-handler-target.e2e.test.ts"
-  ]
+  ],
+  "notes": {
+    "iframe-dom-reclaim.e2e.test.ts": "Upstream test.skip: one test is skipped, so the pass covers the rest of the file only.",
+    "loaded-worker-env.e2e.test.ts": "Passes vacuously: the browser env has no KS_TAIL_TOKEN, so the leak it looks for cannot occur."
+  }
 }
