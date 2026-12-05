@@ -7,7 +7,8 @@
 // importing module's name. Names that look like URLs (the engine keys page modules by URL)
 // resolve with URL semantics so "https://a/b/c.js" + "./d.js" is "https://a/b/d.js".
 
-const URL_LIKE = /^[a-z][a-z0-9+.-]*:\/\//i;
+// "scheme://", plus the opaque data: and blob: URLs, which have no "//" after the scheme.
+const URL_LIKE = /^(?:[a-z][a-z0-9+.-]*:\/\/|data:|blob:)/i;
 
 /** Strips the leading "./" and "/" from path-style names so "./a.js" and "a.js" are one name. */
 export const canonicalName = function (name: string): string {
@@ -26,9 +27,17 @@ const normalizePath = function (path: string): string {
 };
 
 const isRelative = function (spec: string): boolean {
-  return spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/") || spec === "." || spec === "..";
+  return (
+    spec.startsWith("./") ||
+    spec.startsWith("../") ||
+    spec.startsWith("/") ||
+    spec === "." ||
+    spec === ".."
+  );
 };
 
+// workerd's bare-name behaviour is unverified here: its source is not in this checkout, so this
+// treats "foo" as an exact map name first and then as the path "foo" relative to the root.
 /**
  * Resolves `spec` imported from module `importer` to a name present in `has`, or null.
  * An exact module name wins over relative resolution (bare names and URL names).

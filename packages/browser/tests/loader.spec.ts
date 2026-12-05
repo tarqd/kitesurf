@@ -4,15 +4,12 @@
 
 import { expect, test, type Page } from "@playwright/test";
 
-type Scenarios = Window["__loaderTests"];
-
 // The page types are only visible to the harness bundle, so scenarios are called by name.
 const run = async (page: Page, name: string): Promise<any> => {
   await page.goto("/loader.html");
   await expect(page.locator("#status")).toHaveText("ready");
   return await page.evaluate((n) => (window as any).__loaderTests[n](), name);
 };
-void (null as unknown as Scenarios);
 
 test("esm import graph with relative specifiers and import()", async ({ page }) => {
   const out = await run(page, "esmGraph");
@@ -83,10 +80,15 @@ test("terminate() from the parent fails in-flight calls", async ({ page }) => {
   expect(out.after).toContain("abortIsolate() was called");
 });
 
-test("disposing the entrypoint terminates the worker", async ({ page }) => {
-  const out = await run(page, "disposeTerminates");
+test("disposing the last entrypoint keeps the worker; disposing the loaded handle ends it", async ({
+  page,
+}) => {
+  const out = await run(page, "disposeKeepsWorker");
   expect(out.beatsWhileAlive).toBeGreaterThan(3);
-  expect(out.grewAfterDispose).toBe(0);
+  expect(out.grewAfterEntrypointDispose).toBeGreaterThan(3);
+  expect(out.pingAgain).toBe("pong");
+  expect(out.terminatedAfterEntrypointDispose).toBe(false);
+  expect(out.grewAfterLoadedDispose).toBe(0);
   expect(out.terminated).toBe(true);
 });
 
@@ -95,4 +97,180 @@ test("load failures reject calls with a clear message", async ({ page }) => {
   expect(out.missing).toContain('Module not found: "./gone.js"');
   expect(out.unsupported).toContain('"node:fs"');
   expect(out.throws).toContain("failed to start");
+});
+
+test("fetch lockdown: delete and prototype calls cannot reach the network", async ({ page }) => {
+  const { routed, blockedFetch, blockedProto } = await run(page, "lockdown");
+  // Still the routed fetch after `delete self.fetch` (which throws: non-configurable).
+  expect(routed.deleteFetch).toBe("err:TypeError");
+  // No prototype in the chain has fetch, importScripts or close any more.
+  expect(routed.protoFetch).toBe("err:TypeError");
+  expect(routed.chainFetch).toBe("err:TypeError");
+  expect(routed.nativeClose).toBe("err:TypeError");
+  expect(routed.protoOwners).toBe(0);
+  expect(routed.redefine).toBe("err:TypeError");
+  expect(routed.closeConfigurable).toBe(false);
+  expect(blockedFetch).toBe("err:TypeError");
+  expect(blockedProto).toBe("err:TypeError");
+  for (const key of ["caches", "indexedDB", "broadcast", "fontFace", "wsStream", "importScripts"]) {
+    expect(routed[key], key).toBe("undefined");
+  }
+  expect(routed.protoCaches).toBe("undefined");
+  expect(routed.protoImportScripts).toBe("undefined");
+  // The routed fetch is what a routed worker keeps.
+  const direct = await run(page, "outbound");
+  expect(direct.get).toBe("218:intercepted /path");
+});
+
+test("host-leaking accessors leave the prototype in every mode", async ({ page }) => {
+  const out = await run(page, "globalsHardening");
+  for (const mode of ["native", "routed", "blocked"]) {
+    expect(out[mode].owners, mode).toEqual([]);
+    expect(out[mode].importScripts, mode).toBe("undefined");
+    expect(out[mode].locationAssigned, mode).toBe("assigned");
+    expect(out[mode].navigatorAssigned, mode).toBe("assigned");
+    // `delete self.location` must not bring the native WorkerLocation back.
+    expect(out[mode].locationAfterDelete, mode).toBe("undefined");
+    expect(out[mode].navigatorAfterDelete, mode).toBe("undefined");
+    expect(out[mode].cryptoWritable, mode).toBe("inherited");
+  }
+  // Native mode keeps a working fetch as an own property.
+  expect(out.native.fetchType).toBe("function");
+});
+
+test("every way a worker dies carries the message the engine recognises", async ({ page }) => {
+  const out = await run(page, "deathMessages");
+  expect(out).toEqual({
+    terminatePending: true,
+    terminateLater: true,
+    dispose: true,
+    abort: true,
+    abortLater: true,
+    failedStart: true,
+    failedWhenReady: true,
+    nativeCloseBlocked: true,
+  });
+});
+
+test("a worker that stops beating fails its calls", async ({ page }) => {
+  const out = await run(page, "heartbeat");
+  expect(out.aliveAfterIdle).toBe(false);
+  expect(out.spin).toContain("stopped responding");
+  expect(out.elapsed).toBeLessThan(2000);
+});
+
+// Known gap, CSP-only: native eval is on in the worker and `(0, eval)('import(url)')` is not
+// rewritten by __ksDI, so it loads over the native network. M4's `script-src blob:` (without
+// http(s)) must close it; until then this documents the desired behaviour.
+test.fixme("eval'd import() of a network URL is blocked", async ({ page }) => {
+  await page.goto("/loader.html");
+  await expect(page.locator("#status")).toHaveText("ready");
+  const out = await page.evaluate(
+    (u) => (window as any).__loaderTests.evalImportGap(u),
+    new URL("/dist/smoke.js", page.url()).href,
+  );
+  expect(out).toBe("blocked");
+});
+
+test("cjs modules are sloppy; use strict still opts in", async ({ page }) => {
+  const out = await run(page, "sloppyCjs");
+  expect(out.sloppy).toMatchObject({
+    assigned: 5,
+    viaWith: 7,
+    thisIsExports: true,
+    thisIsModuleExports: true,
+    fnThis: true,
+  });
+  expect(out.dyn).toBe("esm");
+  expect(out.leaked).toBe("number");
+  expect(out.strict).toEqual({ r: "ReferenceError" });
+});
+
+test("an aborted routed fetch rejects locally and aborts the outbound request", async ({
+  page,
+}) => {
+  const out = await run(page, "abortFetch");
+  expect(out.name).toBe("AbortError");
+  expect(out.elapsed).toBeLessThan(200);
+  expect(out.outboundAborted).toBe(true);
+  // An already-aborted signal never reaches the outbound.
+  expect(out.startedAfterPre).toBe(0);
+});
+
+test("self.close() terminates the worker and rejects calls", async ({ page }) => {
+  const out = await run(page, "selfClose");
+  expect(out.die).toContain("abortIsolate() was called");
+  expect(out.after).toContain("abortIsolate() was called");
+  expect(out.terminated).toBe(true);
+});
+
+test("an entrypoint can be sent as an argument and inside env", async ({ page }) => {
+  const out = await run(page, "entrypointRpc");
+  expect(out.viaArg).toBe("pong:b");
+  expect(out.stillUsableAfterArg).toBe("pong:b");
+  expect(out.viaEnv).toBe("pong:b");
+  expect(out.viaEnvAgain).toBe("pong:b");
+  expect(out.stillUsableAfterEnv).toBe("pong:b");
+  expect(out.awaitedPing).toBe("pong:b");
+  expect(out.thenIsHidden).toBe(true);
+});
+
+test("entrypoint getters and export-default handler objects", async ({ page }) => {
+  const out = await run(page, "entrypointShapes");
+  expect(out).toEqual({
+    getter: "getter:p",
+    env2: "k",
+    method: "method",
+    fetchText: "obj:k:q:/path",
+    other: "other",
+  });
+});
+
+test("json modules keep __proto__ as an own key and accept import attributes", async ({ page }) => {
+  const out = await run(page, "jsonProto");
+  expect(out.keys).toEqual(["__proto__", "a"]);
+  expect(out.protoIsObject).toBe(true);
+  expect(out.ownProto).toBe('{"polluted":1}');
+  expect(out.polluted).toBeNull();
+});
+
+test("readiness cannot be forged and whenReady rejects on failure", async ({ page }) => {
+  const out = await run(page, "readiness");
+  expect(out.slowMs).toBeGreaterThan(250);
+  expect(out.ok).toBe(1);
+  expect(out.failed).toContain("failed to start");
+  expect(out.failed).toContain("boom at eval");
+  expect(out.terminated).toContain("abortIsolate() was called");
+  expect(out.afterTerminate).toContain("abortIsolate() was called");
+  expect(out.missing).toContain("Module not found");
+});
+
+test("duplicate canonical names error; data: and blob: names are URL-like", async ({ page }) => {
+  const out = await run(page, "resolution");
+  expect(out.dup).toContain("same module");
+  expect(out.urlLike).toBe("blob:7");
+});
+
+test("blob URLs are cached across loads and revoked when unreferenced", async ({ page }) => {
+  const out = await run(page, "blobCache");
+  expect(out.createdFirst).toBeGreaterThanOrEqual(3);
+  // The second load is identical, so every static module blob is shared.
+  expect(out.createdSecond).toBe(0);
+  expect(out.createdThird).toBe(0);
+  expect(out.liveWhileShared).toBeGreaterThan(0);
+  expect(out.idleAfter).toBeGreaterThan(0);
+  expect(out.liveBaseline).toBe(0);
+  expect(out.liveAfterEvict).toBe(0);
+  expect(out.idleAfterEvict).toBe(0);
+  expect(out.revokedByEvict).toBeGreaterThan(0);
+  expect(out.len).toBeGreaterThan(2000);
+});
+
+test("data modules are moved to the worker without detaching the caller's buffer", async ({
+  page,
+}) => {
+  const out = await run(page, "dataTransfer");
+  expect(out.bytes).toEqual([9, 8, 7]);
+  expect(out.callerLength).toBe(3);
+  expect(out.bufferLength).toBe(3);
 });

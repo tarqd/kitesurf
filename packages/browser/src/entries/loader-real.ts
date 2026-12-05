@@ -22,7 +22,8 @@ const GLUE_STUB = `
   export function ks_set_emit_hook() {}
 `;
 
-const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const message = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 const scenarios = {
   async renderer(bundleSource: string) {
