@@ -4,12 +4,22 @@
 
 // Keeps a native import() out of runtime-generated code, which would skip the script gate.
 
+// Page code can patch built-ins, so everything the guard calls is captured here at load time,
+// before any page code runs. Between the check and the compile it looks up nothing else.
+const apply = Reflect.apply;
+const construct = Reflect.construct;
+const regExpExec = RegExp.prototype.exec;
+const stringIncludes = String.prototype.includes;
+const NativeEvalError = EvalError;
+// Not global or sticky, so the match never reads or writes lastIndex state.
+const IMPORT_RE = /\bimport\b/;
+
 // Native eval's import() bypasses __ks_import and its script-gate policy (SRI, page CSP, mixed
 // content, loopback). Source that may contain one throws the error that selects Boa, whose
 // import() goes through the gate. A conservative text test: false positives only cost speed.
 export const routeDynamicImportToBoa = function (source: string): void {
-  if (/\bimport\b/.test(source)) {
-    throw new EvalError("Code generation from strings disallowed for this context");
+  if (apply(regExpExec, IMPORT_RE, [source]) !== null) {
+    throw new NativeEvalError("Code generation from strings disallowed for this context");
   }
 };
 
@@ -19,7 +29,7 @@ const isCodegenError = function (e: unknown): boolean {
     !!err &&
     err.name === "EvalError" &&
     typeof err.message === "string" &&
-    err.message.includes("Code generation from strings disallowed")
+    apply(stringIncludes, err.message, ["Code generation from strings disallowed"]) === true
   );
 };
 
@@ -38,15 +48,17 @@ const KIND_PREFIX: Record<FunctionKind, string> = {
 
 // Boa runs the plain and async kinds: a Boa promise crosses back as a thenable. A Boa generator
 // object is not an iterable V8 can drive, so the generator kinds keep the EvalError.
-const BOA_KINDS: ReadonlySet<FunctionKind> = new Set<FunctionKind>(["function", "async"]);
+const runsOnBoa = function (kind: FunctionKind): boolean {
+  return kind === "function" || kind === "async";
+};
 
 // `Function.prototype.constructor` and the async and generator function constructors reach the
 // same code generation as `Function`, so each is replaced by a guarded one that keeps the native
 // prototype object: `instanceof` and `.constructor` identity are unchanged. Arguments are
-// stringified once, so a stateful `toString` cannot show the guard different text than V8 parses.
+// stringified once with ToString, so a stateful `toString` cannot show the guard different text
+// than V8 parses, and only primitive strings reach the native constructor and Boa.
 export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): void {
   const NativeFunction = Function;
-  const construct = Reflect.construct;
   const natives: Record<FunctionKind, FunctionConstructor> = {
     function: NativeFunction,
     async: Object.getPrototypeOf(async function () {}).constructor,
@@ -57,21 +69,28 @@ export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): 
   for (const kind of Object.keys(natives) as FunctionKind[]) {
     const Native = natives[kind];
     const Guarded: any = function (this: unknown, ...args: unknown[]) {
-      const strs = args.map(String);
+      const strs: string[] = [];
+      let joined = "";
+      let params = "";
+      for (let i = 0; i < args.length; i++) {
+        const text = `${args[i]}`;
+        strs[i] = text;
+        joined = i === 0 ? text : joined + "," + text;
+        if (i < args.length - 1) params = i === 0 ? text : params + "," + text;
+      }
       try {
-        routeDynamicImportToBoa(strs.join(","));
+        routeDynamicImportToBoa(joined);
         return construct(Native, strs, new.target || Guarded);
       } catch (e) {
-        if (boa && BOA_KINDS.has(kind) && isCodegenError(e)) {
-          const body = strs.length ? strs[strs.length - 1] : "";
-          const params = strs.slice(0, -1).join(",");
+        if (boa && runsOnBoa(kind) && isCodegenError(e)) {
+          const body = args.length ? strs[args.length - 1] : "";
           const fn = boa("(" + KIND_PREFIX[kind] + "(" + params + "\n){\n" + body + "\n})");
           if (typeof fn === "function") return fn;
         }
         throw e;
       }
     };
-    Guarded.prototype = Native.prototype;
+    Object.defineProperty(Guarded, "prototype", { value: Native.prototype, writable: false });
     Object.defineProperty(Guarded, "name", { value: Native.name, configurable: true });
     Object.defineProperty(Guarded, "length", { value: Native.length, configurable: true });
     guarded[kind] = Guarded;

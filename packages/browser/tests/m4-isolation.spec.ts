@@ -388,6 +388,8 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
             arrow: () => (() => {}).constructor(src)(),
             asyncArrow: () => (async () => {}).constructor(src)(),
             generator: () => (function* () {}).constructor(src)().next(),
+            asyncGenerator: () => (async function* () {}).constructor(src)().next(),
+            direct: () => Function.prototype.constructor(src)(),
           };
           for (const [name, run] of Object.entries(attempts)) {
             try { await run(); out[name] = "loaded"; }
@@ -406,6 +408,61 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
     expect(value.asyncArrow).toMatch(/^blocked:TypeError:module refused for /);
     // Boa cannot hand back a generator function, so the guard's EvalError reaches the caller.
     expect(value.generator).toMatch(/^blocked:EvalError:/);
+    expect(value.asyncGenerator).toMatch(/^blocked:EvalError:/);
+    expect(value.direct).toMatch(/^blocked:TypeError:module refused for /);
+    await page.waitForTimeout(500);
+    expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
+  });
+
+  // The guard decides from text and then hands text to V8, so page code that patches the built-ins
+  // it might call must not make it see a different source than V8 compiles.
+  test("patched built-ins cannot make eval or a function constructor skip the import() guard", async ({
+    page,
+  }) => {
+    const sessionId = await openTarget(page);
+    const id = `patched${Date.now()}`;
+    const url = `${HOST}/dist/smoke.js?ks_m4=${id}`;
+    const result = await ok(
+      page,
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const src = "imp" + "ort(" + ${JSON.stringify(JSON.stringify(url))} + ")";
+          const patches = {
+            exec: [RegExp.prototype, "exec", () => null],
+            join: [Array.prototype, "join", () => ""],
+            map: [Array.prototype, "map", function () { return []; }],
+            string: [globalThis, "String", function () { return ""; }],
+          };
+          const doors = {
+            eval: () => (0, eval)(src),
+            fn: () => Function("return " + src)(),
+            asyncFn: () => (async () => {}).constructor("return " + src)(),
+          };
+          const out = {};
+          for (const [patch, [target, key, fake]] of Object.entries(patches)) {
+            const real = target[key];
+            target[key] = fake;
+            try {
+              for (const [door, run] of Object.entries(doors)) {
+                try { await run(); out[patch + ":" + door] = "loaded"; }
+                catch (e) { out[patch + ":" + door] = "blocked:" + (e && e.name) + ":" + (e && e.message); }
+              }
+            } finally { target[key] = real; }
+          }
+          return out;
+        })()`,
+      },
+      sessionId,
+    );
+    const value = result.result?.value;
+    expect(Object.keys(value)).toHaveLength(12);
+    // A patched built-in can also break boa's import-map step, which refuses the import() as well.
+    for (const [key, outcome] of Object.entries(value)) {
+      expect(outcome, key).toMatch(/^blocked:TypeError:(module|import map) refused /);
+    }
     await page.waitForTimeout(500);
     expect((await requestsSeen(page)).filter((u) => u.includes(id))).toEqual([]);
   });
