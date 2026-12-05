@@ -432,26 +432,50 @@ const abortReason = function (signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 };
 
-// PageScript's x-kitesurf-* headers carry a request's mode, credentials and attribution. A browser
-// Request in mode "no-cors" silently drops every non-safelisted header; workerd's ignores the
-// mode. This Request builds a no-cors request as "cors", so the engine sees all of its headers.
-const installModeAgnosticRequest = function (): void {
+// A view of `init` with some members overridden. It is a Proxy because PageScript passes a
+// get-only Proxy over an empty target, which a spread would read as empty.
+const withMembers = function (init: RequestInit | undefined, members: object): RequestInit {
+  return new Proxy(init ?? {}, {
+    get: (target, key) =>
+      Object.hasOwn(members, key) ? Reflect.get(members, key) : Reflect.get(target, key, target),
+    has: (target, key) =>
+      Object.hasOwn(members, key) ? Reflect.get(members, key) !== undefined : key in target,
+  });
+};
+
+// `referrer` and `referrerPolicy` are dropped as workerd ignores them, and a blob: worker rejects a
+// relative referrer. clone() keeps the subclass for PageScript's referrer state. `mode` stays
+// native, so page code sees "no-cors".
+const installReferrerAgnosticRequest = function (): void {
   const NativeRequest: typeof Request = Reflect.get(scope, "Request");
-  const ModeAgnosticRequest = class Request extends NativeRequest {
+  const ReferrerAgnosticRequest = class Request extends NativeRequest {
     constructor(input: RequestInfo | URL, init?: RequestInit) {
-      super(input, init?.mode === "no-cors" ? { ...init, mode: "cors" } : init);
+      if (init && typeof init === "object") {
+        init = withMembers(init, { referrer: undefined, referrerPolicy: undefined });
+      }
+      super(input, init);
+    }
+    // A native clone() returns a plain native Request. Keep it a subclass instance so PageScript's
+    // per-instance referrer state and prototype accessors still apply to the copy.
+    clone(): Request {
+      const copy = super.clone();
+      Object.setPrototypeOf(copy, ReferrerAgnosticRequest.prototype);
+      return copy;
     }
   };
-  Object.defineProperty(ModeAgnosticRequest, Symbol.hasInstance, {
+  Object.defineProperty(ReferrerAgnosticRequest, Symbol.hasInstance, {
     value: (value: unknown): boolean => value instanceof NativeRequest,
   });
-  replaceEverywhere("Request", ModeAgnosticRequest, false);
+  replaceEverywhere("Request", ReferrerAgnosticRequest, false);
 };
 
 const makeRoutedFetch = function (parent: ParentApi) {
   let seq = 0;
   return async function fetch(input: RequestInfo | URL, reqInit?: RequestInit): Promise<Response> {
-    const request = new Request(input, reqInit);
+    // A browser Request in mode "no-cors" silently drops every non-safelisted header, which
+    // PageScript's x-kitesurf-* headers are; workerd ignores the mode. The transport Request
+    // therefore always uses "cors" (the page's own Request keeps its mode).
+    const request = new Request(input, withMembers(reqInit, { mode: "cors" }));
     const signal = request.signal;
     if (signal.aborted) throw abortReason(signal);
     const id = ++seq;
@@ -532,7 +556,7 @@ export const __ksStart = async function (
           };
     replaceEverywhere("fetch", locked, true);
   }
-  installModeAgnosticRequest();
+  installReferrerAgnosticRequest();
   startHeartbeat(message.heartbeatMs);
 
   Object.assign(env, await parent.getEnv());

@@ -110,6 +110,7 @@
     "iframe-load-order.e2e.test.ts",
     "iframe-location-invalid-assignment.e2e.test.ts",
     "iframe-location-relative.e2e.test.ts",
+    "iframe-referrer.e2e.test.ts",
     "iframe-same-origin-evaluate.e2e.test.ts",
     "iframe-samesite.e2e.test.ts",
     "iframe-srcdoc.e2e.test.ts",

@@ -249,7 +249,11 @@ export function newNativeRequest(
   init?: Parameters<typeof globalThis.fetch>[1],
 ): Request {
   const ctor = requireIntrinsic(NativeRequest, "Request");
-  return nativeConstruct(ctor, [input, init]) as Request;
+  // Transport only: a browser Request in mode "no-cors" drops the x-kitesurf-* headers that carry
+  // the page's mode and credentials, and workerd ignores the mode. The page's own Request is
+  // built elsewhere and keeps its mode.
+  const transportInit = init ? { ...init, mode: "cors" as const } : init;
+  return nativeConstruct(ctor, [input, transportInit]) as Request;
 }
 
 export function requestHeaders(request: Request): Headers {
