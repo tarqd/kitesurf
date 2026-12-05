@@ -11,6 +11,7 @@ const construct = Reflect.construct;
 const regExpExec = RegExp.prototype.exec;
 const stringIncludes = String.prototype.includes;
 const NativeEvalError = EvalError;
+const setProto = Object.setPrototypeOf;
 // Not global or sticky, so the match never reads or writes lastIndex state.
 const IMPORT_RE = /\bimport\b/;
 
@@ -69,7 +70,8 @@ export const installGuardedFunctionConstructors = function (boa: BoaEvaluator): 
   for (const kind of Object.keys(natives) as FunctionKind[]) {
     const Native = natives[kind];
     const Guarded: any = function (this: unknown, ...args: unknown[]) {
-      const strs: string[] = [];
+      // Null prototype: an Array.prototype accessor must not change what V8 reads back.
+      const strs = setProto([], null) as string[];
       let joined = "";
       let params = "";
       for (let i = 0; i < args.length; i++) {

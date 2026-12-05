@@ -452,12 +452,30 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
               }
             } finally { target[key] = real; }
           }
+          // A setter that drops the guard's write to index 0 and a getter that supplies other text
+          // must not change what V8 compiles after the guard has checked the real arguments.
+          const accessor = (text) => ({
+            configurable: true,
+            set(_) {},
+            get() { return text; },
+          });
+          Object.defineProperty(Array.prototype, "0", accessor("x = " + src));
+          try {
+            const f = new Function("x", "return x");
+            out.accessorSource = String(f);
+            out.accessorResult = String(await f());
+          } catch (e) { out.accessorError = (e && e.name) + ":" + (e && e.message); }
+          finally { delete Array.prototype[0]; }
           return out;
         })()`,
       },
       sessionId,
     );
     const value = result.result?.value;
+    expect(value.accessorSource ?? "").not.toContain("import");
+    expect(value.accessorError).toBeUndefined();
+    expect(value.accessorResult ?? "undefined").toBe("undefined");
+    for (const key of ["accessorSource", "accessorResult", "accessorError"]) delete value[key];
     expect(Object.keys(value)).toHaveLength(12);
     // A patched built-in can also break boa's import-map step, which refuses the import() as well.
     for (const [key, outcome] of Object.entries(value)) {
