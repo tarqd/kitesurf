@@ -23,6 +23,7 @@ function sessionRequest(requestUrl) {
  * @typedef {{ connections: number, pageErrors: string[] }} BridgeStats
  * @typedef {{ url: string, stats: BridgeStats, close(): Promise<void> }} Bridge
  * The engine's egress is the harness origin's fetch proxy (scripts/serve.mjs).
+ * `port` 0 picks a free port; `url` reports the one bound.
  * @param {{ harnessUrl: string, port: number }} o
  * @returns {Promise<Bridge>}
  */
@@ -43,28 +44,47 @@ export async function startBridge({ harnessUrl, port }) {
   await page.waitForFunction(() => document.getElementById("status")?.textContent === "ready");
 
   let nextId = 1;
-  const server = createWsServer((socket, requestUrl) => {
-    const id = nextId++;
-    stats.connections++;
-    sockets.set(id, socket);
-    const session = sessionRequest(requestUrl);
-    let chain = page
-      .evaluate(([i, s]) => window.ksE2e.open(i, s), [id, session])
-      .catch(() => socket.close());
-    // Evaluate calls reach the page in order, but the engine opens asynchronously: queue frames.
-    socket.onmessage = (data) => {
-      chain = chain.then(() => page.evaluate(([i, d]) => window.ksE2e.send(i, d), [id, data]));
-    };
-    socket.onclose = () => {
-      if (!sockets.delete(id)) return;
-      chain = chain
-        .then(() => page.evaluate((i) => window.ksE2e.close(i), id))
-        .catch(() => undefined);
-    };
-  });
-  await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  const fail = (id, socket, what) => (error) => {
+    console.error(`[e2e-bridge] socket ${id}: ${what} failed: ${error}`);
+    socket.close();
+  };
+  const server = createWsServer(
+    (socket, _requestUrl, session) => {
+      const id = nextId++;
+      stats.connections++;
+      sockets.set(id, socket);
+      let chain = page
+        .evaluate(([i, s]) => window.ksE2e.open(i, s), [id, session])
+        .catch(fail(id, socket, "open"));
+      // Evaluate calls reach the page in order, but the engine opens asynchronously: queue frames.
+      socket.onmessage = (data) => {
+        chain = chain
+          .then(() => page.evaluate(([i, d]) => window.ksE2e.send(i, d), [id, data]))
+          .catch(fail(id, socket, "send"));
+      };
+      socket.onclose = () => {
+        if (!sockets.delete(id)) return;
+        chain = chain
+          .then(() => page.evaluate((i) => window.ksE2e.close(i), id))
+          .catch(() => undefined);
+      };
+    },
+    (requestUrl) => sessionRequest(requestUrl),
+  );
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve(undefined);
+      });
+    });
+  } catch (error) {
+    await browser.close().catch(() => undefined);
+    throw new Error(`e2e bridge cannot listen on 127.0.0.1:${port}: ${error}`);
+  }
   return {
-    url: `ws://127.0.0.1:${port}`,
+    url: `ws://127.0.0.1:${server.address().port}`,
     stats,
     async close() {
       server.close();

@@ -22,11 +22,14 @@ function frame(opcode, payload) {
   return Buffer.concat([head, payload]);
 }
 
+// `parseRequest` runs on the URL before the handshake; if it throws, the upgrade gets a 400, and
+// its result goes to `onConnection` as the third argument.
 /**
- * @param {(socket: any, url: string) => void} onConnection
+ * @param {(socket: any, url: string, parsed: any) => void} onConnection
+ * @param {(url: string) => any} [parseRequest]
  * @returns {import("node:http").Server}
  */
-export function createWsServer(onConnection) {
+export function createWsServer(onConnection, parseRequest = () => undefined) {
   // `socket` has send, close, onmessage and onclose.
   const server = createServer((req, res) => {
     if (req.url === "/__health") res.end("ok");
@@ -35,6 +38,14 @@ export function createWsServer(onConnection) {
   server.on("upgrade", (req, tcp) => {
     const key = req.headers["sec-websocket-key"];
     if (!key) return tcp.destroy();
+    let parsed;
+    try {
+      parsed = parseRequest(req.url ?? "/");
+    } catch (error) {
+      console.error(`[e2e-bridge] refused upgrade ${req.url}: ${error}`);
+      tcp.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     const accept = createHash("sha1")
       .update(key + GUID)
       .digest("base64");
@@ -105,7 +116,7 @@ export function createWsServer(onConnection) {
     });
     tcp.on("close", finish);
     tcp.on("error", finish);
-    onConnection(socket, req.url ?? "/");
+    onConnection(socket, req.url ?? "/", parsed);
   });
   return server;
 }
