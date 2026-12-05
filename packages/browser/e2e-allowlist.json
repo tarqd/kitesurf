@@ -117,7 +117,6 @@
     "iframe-samesite.e2e.test.ts",
     "iframe-srcdoc.e2e.test.ts",
     "iframe-window-constructors.e2e.test.ts",
-    "image-svg-network-size.e2e.test.ts",
     "img-data-url-load.e2e.test.ts",
     "img-dimensions.e2e.test.ts",
     "img-src-change.e2e.test.ts",
