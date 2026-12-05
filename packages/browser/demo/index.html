@@ -8,7 +8,7 @@ https://opensource.org/licenses/Apache-2.0
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Kiteloop: a browser engine in your browser</title>
     <meta
       name="description"
@@ -34,57 +34,172 @@ https://opensource.org/licenses/Apache-2.0
           --line: #2c333b;
         }
       }
-      * { box-sizing: border-box; }
-      html, body { height: 100%; margin: 0; }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
       body {
         display: grid;
-        grid-template-rows: auto auto 1fr auto;
-        font: 14px/1.4 system-ui, sans-serif;
+        grid-template-rows: auto auto auto 1fr auto;
+        grid-template-columns: minmax(0, 1fr);
+        height: 100dvh;
+        font:
+          14px/1.4 system-ui,
+          sans-serif;
         background: var(--bg);
         color: var(--ink);
       }
+      /* Explicit rows: a hidden section must not shift the others into its row. */
+      header {
+        grid-row: 1;
+      }
+      nav {
+        grid-row: 2;
+      }
+      .browse {
+        grid-row: 3;
+      }
+      main {
+        grid-row: 4;
+      }
+      footer {
+        grid-row: 5;
+      }
       header {
         display: flex;
+        flex-wrap: wrap;
         align-items: baseline;
-        gap: 12px;
+        column-gap: 12px;
         padding: 12px 16px 4px;
       }
-      header h1 { font-size: 18px; margin: 0; }
-      header h1 span { color: var(--accent); }
-      header p { margin: 0; color: var(--muted); }
-      .bar {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-        align-items: center;
-        padding: 8px 16px;
+      header h1 {
+        font-size: 18px;
+        margin: 0;
       }
-      form { display: flex; flex: 1 1 420px; gap: 8px; }
-      input, textarea, button {
+      header h1 span {
+        color: var(--accent);
+      }
+      header p {
+        margin: 0;
+        color: var(--muted);
+      }
+      nav {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 16px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      nav [role="tab"] {
+        padding: 8px 14px;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        background: none;
+        color: var(--muted);
+        font-weight: 500;
+      }
+      nav [role="tab"][aria-selected="true"] {
+        color: var(--ink);
+        border-bottom-color: var(--accent);
+      }
+      #status {
+        margin-left: auto;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      #status[data-kind="busy"]::before {
+        content: "⏳ ";
+      }
+      #status[data-kind="error"] {
+        color: var(--error);
+        white-space: normal;
+      }
+      input,
+      textarea,
+      button {
         font: inherit;
         color: inherit;
         background: var(--panel);
         border: 1px solid var(--line);
         border-radius: 8px;
       }
-      input { flex: 1; padding: 8px 12px; }
-      button { padding: 8px 14px; cursor: pointer; }
-      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-      .examples { display: flex; flex-wrap: wrap; gap: 6px; }
-      .examples button { padding: 4px 10px; font-size: 13px; }
+      button {
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .browse {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 10px 16px;
+      }
+      form {
+        display: flex;
+        flex: 1 1 420px;
+        gap: 8px;
+      }
+      input {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 12px;
+      }
+      .examples {
+        display: flex;
+        gap: 6px;
+        max-width: 100%;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .examples button {
+        flex: none;
+        padding: 4px 10px;
+        font-size: 13px;
+      }
       main {
         display: grid;
-        grid-template-columns: minmax(260px, 30%) 1fr;
+        grid-template-columns: minmax(0, 1fr);
         gap: 12px;
         padding: 0 16px 12px;
         min-height: 0;
       }
-      .editor { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+      .editor {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        min-height: 0;
+      }
       .editor textarea {
         flex: 1;
+        min-height: 0;
         padding: 10px;
         resize: none;
-        font: 12px/1.5 ui-monospace, monospace;
+        font:
+          12px/1.5 ui-monospace,
+          monospace;
+      }
+      body[data-mode="render"] .browse {
+        display: none;
+      }
+      body[data-mode="render"] main {
+        grid-template-columns: minmax(260px, 30%) minmax(0, 1fr);
+        padding-top: 12px;
+      }
+      body[data-mode="render"] .editor {
+        display: flex;
       }
       #stage {
         position: relative;
@@ -94,18 +209,43 @@ https://opensource.org/licenses/Apache-2.0
         border-radius: 8px;
         background: #fff;
       }
-      #screen { display: block; outline: none; }
-      #status { color: var(--muted); }
-      #status[data-kind="busy"]::before { content: "⏳ "; }
-      #status[data-kind="error"] { color: var(--error); }
-      footer { padding: 6px 16px 10px; color: var(--muted); font-size: 12px; }
-      footer a { color: inherit; }
+      #screen {
+        position: absolute;
+        top: 0;
+        left: 0;
+        display: block;
+        outline: none;
+      }
+      footer {
+        padding: 6px 16px calc(10px + env(safe-area-inset-bottom));
+        color: var(--muted);
+        font-size: 12px;
+      }
+      footer a {
+        color: inherit;
+      }
       @media (max-width: 800px) {
-        main { grid-template-columns: 1fr; grid-template-rows: 200px 1fr; }
+        header p {
+          display: none;
+        }
+        main {
+          padding: 0 8px 8px;
+        }
+        .browse {
+          padding: 8px;
+        }
+        body[data-mode="render"] main {
+          grid-template-columns: minmax(0, 1fr);
+          grid-template-rows: minmax(0, 35%) minmax(0, 1fr);
+          padding-top: 8px;
+        }
+        footer {
+          display: none;
+        }
       }
     </style>
   </head>
-  <body>
+  <body data-mode="browse">
     <header>
       <h1>Kite<span>loop</span></h1>
       <p>
@@ -113,13 +253,24 @@ https://opensource.org/licenses/Apache-2.0
         this tab.
       </p>
     </header>
-    <div class="bar">
+    <nav role="tablist" aria-label="Mode">
+      <button role="tab" id="tab-browse" data-mode="browse" aria-selected="true">Browse</button>
+      <button role="tab" id="tab-render" data-mode="render" aria-selected="false">
+        Render HTML
+      </button>
+      <span id="status" data-kind="busy" role="status">Loading…</span>
+    </nav>
+    <div class="browse">
       <form id="address-form">
         <input
           id="address"
           type="text"
+          inputmode="url"
+          autocapitalize="off"
+          autocomplete="off"
           placeholder="Enter a URL, e.g. example.com"
           spellcheck="false"
+          aria-label="Address"
         />
         <button class="primary" type="submit">Go</button>
       </form>
@@ -130,12 +281,11 @@ https://opensource.org/licenses/Apache-2.0
         <button data-url="https://news.ycombinator.com/">Hacker News</button>
         <button data-url="https://todomvc.com/examples/react/dist/">TodoMVC React</button>
       </div>
-      <span id="status" data-kind="busy">Loading…</span>
     </div>
     <main>
       <div class="editor">
         <textarea id="html" spellcheck="false" aria-label="HTML to render"></textarea>
-        <button id="render">Render HTML →</button>
+        <button class="primary" id="render">Render HTML</button>
       </div>
       <div id="stage"><canvas id="screen" tabindex="0" aria-label="Rendered page"></canvas></div>
     </main>

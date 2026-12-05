@@ -116,9 +116,27 @@ const normalizeAddress = (value: string): string => {
   return `https://${text}`;
 };
 
+// Browse (address bar) and Render HTML (editor) share the one viewport; CSS keys off the mode.
+type Mode = "browse" | "render";
+const tabs = document.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+const setMode = function (mode: Mode): void {
+  document.body.dataset.mode = mode;
+  for (const tab of tabs) tab.setAttribute("aria-selected", String(tab.dataset.mode === mode));
+};
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    const mode: Mode = tab.dataset.mode === "render" ? "render" : "browse";
+    setMode(mode);
+    if (mode === "render") history.replaceState(null, "", "#render");
+    (mode === "render" ? html : address).focus();
+  });
+}
+
 const go = function (): void {
   const url = normalizeAddress(address.value);
+  if (!url) return;
   address.value = url;
+  address.blur();
   history.replaceState(null, "", `#${encodeURIComponent(url)}`);
   void load(url);
 };
@@ -128,7 +146,7 @@ byId("address-form").addEventListener("submit", (e) => {
   go();
 });
 byId("render").addEventListener("click", () => {
-  history.replaceState(null, "", location.pathname);
+  history.replaceState(null, "", "#render");
   void load(html.value);
 });
 for (const el of document.querySelectorAll<HTMLButtonElement>("[data-url]")) {
@@ -143,9 +161,12 @@ new ResizeObserver(() => {
   if (viewer) fitCanvas();
 }).observe(stage);
 
-// Starts with a URL from the hash (a shared link) or the sample markup.
+// A shared link names a URL to browse, or #render for the editor; otherwise the sample shows.
 const shared = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : "";
-if (shared && !shared.startsWith("<")) {
+if (shared === "render") {
+  setMode("render");
+  void load(SAMPLE_HTML);
+} else if (shared && !shared.startsWith("<")) {
   address.value = shared;
   void load(shared);
 } else {
