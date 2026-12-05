@@ -17,7 +17,7 @@ const HOST = `http://127.0.0.1:${PORT}`;
 const SANDBOX = `http://localhost:${PORT + 1}`;
 const FIXTURES = `http://127.0.0.1:${PORT + 2}`;
 const CSP_PATTERN =
-  /^default-src 'none'; script-src blob: 'sha256-[A-Za-z0-9+/=]+' 'wasm-unsafe-eval'; worker-src blob:$/;
+  /^default-src 'none'; script-src blob: 'sha256-[A-Za-z0-9+/=]+' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:$/;
 
 const send = async (page: Page, method: string, params?: object, sessionId?: string) =>
   await page.evaluate(
@@ -240,10 +240,10 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
       for (const [name, value] of Object.entries(attempts)) {
         expect(String(value), name).not.toMatch(SUCCESS);
       }
-      // Eval is off even where the shim does not erase the network APIs, so import() by
-      // eval and new Function reject before they reach the network.
-      expect(out.evalImport).toBe("threw EvalError");
-      expect(out.newFunction).toBe("threw EvalError");
+      // Eval runs, but its import() of a network URL is a module fetch the CSP's script-src
+      // refuses, so it rejects before it reaches the network.
+      expect(out.evalImport).toBe("threw TypeError");
+      expect(out.newFunction).toBe("threw TypeError");
       expect(leaked).toEqual([]);
     });
   }
@@ -285,11 +285,11 @@ test.describe("page JS escape attempts fail with the CSP alone and with the shim
        catch (e) { return "blocked:" + e.name; }`,
       url,
     );
-    expect(out).toBe("blocked:EvalError");
+    expect(out).toBe("blocked:TypeError");
     expect(await requestsSeen(page)).not.toContain(new URL(url).pathname + new URL(url).search);
   });
 
-  // The page's eval runs on boa, and its import() goes through the engine's routed fetch, which
+  // The page's eval runs on boa when its source may import(), and that import() goes through the engine's routed fetch, which
   // refuses a loopback URL before any network use. That is the engine's doing, not the CSP's;
   // the CSP's part is in the tests above, which run in the frame's workers directly.
   test("the engine's page isolate has no native fetch, and an eval'd import() of a loopback URL never reaches the network", async ({

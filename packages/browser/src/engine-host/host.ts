@@ -22,7 +22,8 @@ export interface EngineHostOptions {
   allowPrivateNetwork?: boolean;
   /**
    * A port to the isolate host iframe (src/isolate-host): isolates are created there, under
-   * its CSP. Page `eval` then runs on boa, as on Workers, since the CSP forbids V8 eval.
+   * its CSP, which allows V8 eval, so page `eval` runs natively. An eval'd source that may
+   * contain `import()` still runs on boa, where the script gate sees it.
    */
   isolatePort?: MessagePort;
   /** Path and query of the CDP session's request (`/devtools/browser?ks_font_profile=macos`). */
@@ -80,8 +81,6 @@ export function startEngineHost(
       helloTimeoutMs: options.helloTimeoutMs,
     });
     env.LOADER = cast<WorkerLoader>(new BrowserWorkerLoader({ spawner }));
-    // V8 eval is blocked in the iframe, so the page's native-eval-first paths would only fail.
-    env.KITESURF_NATIVE_EVAL = "";
   }
   installEngineExports(ctx, env);
   const { proxyUrl } = options;

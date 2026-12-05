@@ -95,11 +95,13 @@ async function isolateHostDocument(html) {
     // string, template and regular expression alike.
     .replace(/<(\/script|!--)/gi, "\\x3C$1");
   const hash = `sha256-${createHash("sha256").update(bundle).digest("base64")}`;
+  // This CSP is the isolate frame's security boundary (no network, scripts only from blob: and
+  // this hash), so any real host of the frame must send it unchanged, hash included.
   return {
     body: html
       .toString()
       .replace(/<!-- @BUNDLE@.*?-->/, () => `<script type="module">${bundle}</script>`),
-    csp: `default-src 'none'; script-src blob: '${hash}' 'wasm-unsafe-eval'; worker-src blob:`,
+    csp: `default-src 'none'; script-src blob: '${hash}' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:`,
   };
 }
 

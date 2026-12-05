@@ -30,7 +30,7 @@ With `globalOutbound` set (a fetcher or `null`) the shim redefines `fetch` and t
 globals on the global and on `WorkerGlobalScope.prototype`. That is defence in depth: the real
 boundary is the CSP the isolate host document applies (a credentialless iframe on another site,
 `src/isolate-host`),
-`default-src 'none'; script-src blob: 'sha256-…' 'wasm-unsafe-eval'; worker-src blob:`. The shim also
+`default-src 'none'; script-src blob: 'sha256-…' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src blob:`. The shim also
 erases the same-origin state workers of that frame would share (`indexedDB`, `caches`,
 `BroadcastChannel`, `navigator.locks`, `navigator.storage`) in the locked modes. Not covered by the
 lockdown, so CSP-only: a native `import()` of a URL in code the lexer could not rewrite.
