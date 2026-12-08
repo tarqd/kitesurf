@@ -1109,14 +1109,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 0788a1e5e4d8e92892198c4a07ba47cf1ab1a499554c5b71add5e2ad2b6655bf",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml fbd71a7ae816feb550261f0e50c98e8678299b36bc4e259712e89761c840de34",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml c1b30ede26fa31a78e61f5e306c6efb962c5f7bb5d69895555d4867f995ee468",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 3ff7de1a54666167a990c30c2ac07c5446567b8f8b8bc477b7d0ba8fe1a792b8",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 3016afd70c71d7d8f46e1c436a048c7d6542a196d257c9e1dfa3e8997793e949",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 0e0dabac2aacf350f6fe48982b4da7f92fb964ebcac019c90940703d7e61caba",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml db05f35ee6bf6155b65a6c1d6e8500900f7634a7bcb5856117b2bf6f74210e7f",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 3ff7de1a54666167a990c30c2ac07c5446567b8f8b8bc477b7d0ba8fe1a792b8",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c307938dacbf708918bc3a7e6274a1632e7c1901413e6db8734f96a6605ffe11",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml a83a95ac9654362d902e38fc2554ec23351de85a8e9a6927a6608ea8f1352130",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 3ce6dfc5acfa9825499f62e8e68c539b22198afab40b8da00dcadc41ca5efc39",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 3ff7de1a54666167a990c30c2ac07c5446567b8f8b8bc477b7d0ba8fe1a792b8",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1355,7 +1355,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Snap-blurred-shadow-quadrants-to-the-device-grid-at-a.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
@@ -6851,7 +6852,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Snap-blurred-shadow-quadrants-to-the-device-grid-at-a.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
@@ -8866,7 +8868,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Snap-blurred-shadow-quadrants-to-the-device-grid-at-a.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
