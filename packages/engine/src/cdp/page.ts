@@ -459,15 +459,16 @@ interface ScreenshotCapture {
   scale: number;
 }
 
-// The image is at the emulated device pixel ratio, except where the clip's scale cancels it:
-// Playwright's `scale: "css"` sends 1 / deviceScaleFactor and expects CSS-pixel output.
+// Chrome's rule: image pixels per CSS pixel are clip.scale times the emulated device pixel
+// ratio. Playwright's `scale: "css"` sends 1 / deviceScaleFactor and gets CSS-pixel output.
 function screenshotScale(
   clip: Protocol.Page.Viewport | undefined,
   deviceScaleFactor: number,
 ): number {
   const ratio = Math.min(deviceScaleFactor || 1, MAX_DEVICE_SCALE_FACTOR);
-  if (clip && clip.scale !== undefined && clip.scale !== 1 && clip.scale * ratio === 1) return 1;
-  return ratio;
+  const scale = clip?.scale === undefined ? ratio : clip.scale * ratio;
+  // Snap float noise such as 0.5 * 2.0000000001 so a CSS-size capture stays exactly 1.
+  return Math.abs(scale - 1) < 1e-9 ? 1 : scale;
 }
 
 function readScreenshotClipRect(
@@ -483,15 +484,21 @@ function readScreenshotClipRect(
     : null;
 }
 
-// Rendering is in CSS pixels, so a clip scale only works when it cancels the emulated device
-// pixel ratio. Playwright's `scale: "css"` sends exactly that (1 / deviceScaleFactor).
+// The rasterizer takes any scale in (0, MAX_DEVICE_SCALE_FACTOR]; anything else is refused
+// rather than silently rendered at another scale.
 function assertSupportedClipScale(
   clip: Protocol.Page.Viewport | undefined,
   deviceScaleFactor: number,
 ): void {
-  if (!clip || clip.scale === undefined || clip.scale === 1) return;
-  if (clip.scale * (deviceScaleFactor || 1) === 1) return;
-  throw new Error("Page.captureScreenshot failed: clip.scale other than 1 is not supported");
+  if (!clip || clip.scale === undefined) return;
+  if (typeof clip.scale !== "number" || !Number.isFinite(clip.scale) || clip.scale <= 0) {
+    throw new Error("Page.captureScreenshot failed: clip.scale must be a positive number");
+  }
+  if (screenshotScale(clip, deviceScaleFactor) > MAX_DEVICE_SCALE_FACTOR) {
+    throw new Error(
+      `Page.captureScreenshot failed: clip.scale times deviceScaleFactor exceeds ${MAX_DEVICE_SCALE_FACTOR}`,
+    );
+  }
 }
 
 // A clip wins; otherwise a beyond-viewport capture spans the document, and the viewport is the
