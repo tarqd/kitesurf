@@ -85,6 +85,9 @@ const rasterizer = new SceneRasterizer();
 
 let retainedKey = "";
 let retainedSeq = -1;
+// A scaled frame is never retained for patching, but an idle poll still compares scenes: the last
+// scaled frame's scene, under the caller's key and scale.
+let lastScaled: { key: string; scale: number; scene: Uint8Array } | null = null;
 let retainedScene: Uint8Array | null = null;
 // A scene still changes when an animation runs where the viewport can't show
 // it, so a poll that encodes the same image answers unchanged. The scroll
@@ -614,7 +617,14 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
     const phases: string[] = [];
     const timed = makePhaseTimer(phases);
     enterResourceScope(opts.scope);
+    // The rasterizer is shared, so every frame sets its scale, including a return to 1.
+    const scale =
+      typeof opts.scale === "number" && Number.isFinite(opts.scale) && opts.scale > 0
+        ? opts.scale
+        : 1;
+    rasterizer.setScale(scale);
     const partialKey =
+      scale === 1 &&
       typeof opts.partialKey === "string" &&
       opts.partialKey.length > 0 &&
       !opts.clip &&
@@ -680,6 +690,25 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
     ) {
       phases.push("sameScene");
       retainedSeq = seq;
+      return { unchanged: true, seq, scrollX, scrollY };
+    }
+    const scaledKey =
+      scale !== 1 &&
+      !opts.clip &&
+      opts.omitBackground !== true &&
+      typeof opts.partialKey === "string"
+        ? opts.partialKey
+        : "";
+    if (
+      scaledKey !== "" &&
+      typeof opts.sinceSeq === "number" &&
+      opts.sinceSeq >= 0 &&
+      lastScaled !== null &&
+      lastScaled.key === scaledKey &&
+      lastScaled.scale === scale &&
+      sameBytes(lastScaled.scene, scene)
+    ) {
+      phases.push("sameScene");
       return { unchanged: true, seq, scrollX, scrollY };
     }
     const patches = recordReply?.patches ?? [];
@@ -786,6 +815,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
         return { unchanged: true, phases, seq, scrollX, scrollY };
       }
     }
+    lastScaled = scaledKey !== "" ? { key: scaledKey, scale, scene } : null;
     return { bytes, info, phases, seq, scrollX, scrollY };
   }
 

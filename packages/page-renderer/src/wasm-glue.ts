@@ -16,6 +16,7 @@ export declare class StreamingPdf {
 
 export declare class SceneRasterizer {
   constructor();
+  setScale(scale: number): void;
   missingResources(scene: Uint8Array): Uint8Array;
   putResources(batch: Uint8Array): number;
   pendingFontAssets(): string;

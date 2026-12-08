@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -66,12 +66,33 @@ pub(crate) struct ResourceStore {
     pending_images: HashMap<u64, (u32, u32, (u32, u32))>,
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
+    /// Device pixels per CSS pixel; scales decode hints. Zero means 1.
+    decode_scale: f64,
 }
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 
 impl ResourceStore {
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    pub(crate) fn set_decode_scale(&mut self, scale: f64) {
+        self.decode_scale = scale;
+    }
+
+    /// The hint in device pixels. The mip choice still never exceeds the intrinsic size.
+    fn scaled_hint(&self, hint: (u32, u32)) -> (u32, u32) {
+        let s = if self.decode_scale > 0.0 {
+            self.decode_scale
+        } else {
+            1.0
+        };
+        if s == 1.0 || hint.0 == 0 || hint.1 == 0 {
+            return hint;
+        }
+        let up = |v: u32| (v as f64 * s).ceil().min(u32::MAX as f64) as u32;
+        (up(hint.0), up(hint.1))
+    }
+
     fn insert_font(&mut self, key: u64, font: FontData) {
         let len = font.data.data().len();
         if let Some(old) = self.fonts.insert(key, font) {
@@ -185,13 +206,15 @@ impl ResourceStore {
                         && self
                             .images
                             .get(&hash)
-                            .is_none_or(|img| !decode_covers(img, w, h, hint))
+                            .is_none_or(|img| !decode_covers(img, w, h, self.scaled_hint(hint)))
                     {
                         self.pending_images.insert(hash, (w, h, hint));
                     }
                     continue;
                 }
-                if let Some(img) = decode_image_payload(w, h, format, hint, body.into()) {
+                if let Some(img) =
+                    decode_image_payload(w, h, format, self.scaled_hint(hint), body.into())
+                {
                     self.insert_image(hash, img);
                     self.broken_images.remove(&hash);
                     self.pending_images.remove(&hash);
@@ -259,7 +282,7 @@ impl ResourceStore {
         let Some((w, h, hint)) = self.pending_images.remove(&key) else {
             return 0;
         };
-        match decode_image_payload(w, h, 2, hint, bytes.into()) {
+        match decode_image_payload(w, h, 2, self.scaled_hint(hint), bytes.into()) {
             Some(img) => {
                 self.insert_image(key, img);
                 self.broken_images.remove(&key);
@@ -371,7 +394,7 @@ pub(crate) fn missing_resources(store: &ResourceStore, scene_bytes: &[u8]) -> Ve
             // A broken key with a cached copy is a failed upgrade: paint the smaller decode
             // instead of reporting it missing every frame.
             Some(img) if res.format == 2 => {
-                let (hw, hh) = decode_hint(res);
+                let (hw, hh) = store.scaled_hint(decode_hint(res));
                 if !decode_covers(img, res.width, res.height, (hw, hh))
                     && !store.broken_images.contains(hash)
                 {
@@ -675,6 +698,8 @@ impl<'a> ReplayContext<'a> {
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayVisitor<'a, 'b, S: PaintScene> {
     scene: &'a mut S,
+    /// Device scale applied to every scene transform; brush transforms stay in shape space.
+    base: Affine,
     ctx: &'a ReplayContext<'b>,
     missing_fonts: u32,
     missing_images: u32,
@@ -701,8 +726,12 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
 const PIXEL_EDGE_EPSILON: f64 = 1e-3;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl]) -> bool {
-    let t = affine(transform);
+fn is_whole_pixel_rect(
+    base: Affine,
+    transform: DecodedTransform,
+    clip_path: &[DecodedPathEl],
+) -> bool {
+    let t = base * affine(transform);
     let c = t.as_coeffs();
     if c[1] != 0.0 || c[2] != 0.0 {
         return false;
@@ -752,6 +781,8 @@ struct LayerComposeScan {
     /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
     has_filter: bool,
     dimensions: (u32, u32),
+    /// Device scale, so clip edges are tested in device pixels.
+    base: Affine,
     depth: u32,
     unbalanced: bool,
     opaque_background: bool,
@@ -807,7 +838,7 @@ impl SceneVisitor for LayerComposeScan {
             && self.depth == 0
             && matches!(paint, DecodedPaint::Solid { a: 255, .. })
             && transform.is_identity()
-            && is_whole_pixel_rect(transform, path)
+            && is_whole_pixel_rect(self.base, transform, path)
         {
             let bounds = bez_path(path).bounding_box();
             self.opaque_background = bounds.x0 <= 0.0
@@ -857,9 +888,14 @@ impl LayerComposeScan {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerComposeScan {
+fn scan_layer_composition(
+    scene_bytes: &[u8],
+    dimensions: (u32, u32),
+    scale: f64,
+) -> LayerComposeScan {
     let mut scan = LayerComposeScan {
         dimensions,
+        base: Affine::scale(scale),
         ..Default::default()
     };
     if scene_decode::decode(scene_bytes, &mut scan).is_err() {
@@ -1118,7 +1154,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             Fill::NonZero,
             blend,
             alpha,
-            affine(transform),
+            self.base * affine(transform),
             &clip,
             filter,
             backdrop_filter,
@@ -1137,17 +1173,23 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         if std::mem::take(&mut self.rect_clip) && !self.has_filter {
             let rect = bez_path(clip_path).bounding_box();
             self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &rect);
+                .push_clip_layer(Fill::NonZero, self.base * affine(transform), &rect);
             self.open_clip_paths.push(false);
             return;
         }
-        let as_path = !needs_layer && is_whole_pixel_rect(transform, clip_path);
+        let as_path = !needs_layer && is_whole_pixel_rect(self.base, transform, clip_path);
         if as_path {
-            self.scene
-                .push_clip_path(Fill::NonZero, affine(transform), &bez_path(clip_path));
+            self.scene.push_clip_path(
+                Fill::NonZero,
+                self.base * affine(transform),
+                &bez_path(clip_path),
+            );
         } else {
-            self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &bez_path(clip_path));
+            self.scene.push_clip_layer(
+                Fill::NonZero,
+                self.base * affine(transform),
+                &bez_path(clip_path),
+            );
         }
         self.open_clip_paths.push(as_path);
     }
@@ -1165,12 +1207,12 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         if std::mem::take(&mut self.rect_clip) {
             let rect = bez_path(clip_path).bounding_box();
             self.scene
-                .push_mask_layer(Fill::NonZero, mode, affine(transform), &rect);
+                .push_mask_layer(Fill::NonZero, mode, self.base * affine(transform), &rect);
         } else {
             self.scene.push_mask_layer(
                 Fill::NonZero,
                 mode,
-                affine(transform),
+                self.base * affine(transform),
                 &bez_path(clip_path),
             );
         }
@@ -1208,7 +1250,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         let p = bez_path(path);
         let bt = brush_transform.map(affine);
         let aa = self.take_anti_aliasing();
-        self.fill_with_paint(rule, affine(transform), bt, &paint, &p, aa);
+        self.fill_with_paint(rule, self.base * affine(transform), bt, &paint, &p, aa);
     }
 
     #[allow(
@@ -1245,7 +1287,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         if !dashes.is_empty() {
             style = style.with_dashes(dash_offset as f64, dashes.iter().map(|d| *d as f64));
         }
-        let t = affine(transform);
+        let t = self.base * affine(transform);
         let bt_wire = brush_transform.map(affine);
         let p = bez_path(path);
         let aa = self.take_anti_aliasing();
@@ -1301,7 +1343,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             x: *x,
             y: *y,
         });
-        let t = affine(transform);
+        let t = self.base * affine(transform);
         match &paint {
             DecodedPaint::Solid { r, g, b, a } => {
                 self.scene.draw_glyphs(
@@ -1382,7 +1424,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         );
         let (cr, cg, cb, ca) = shadow.rgba;
         self.scene.draw_box_shadow(
-            affine(transform),
+            self.base * affine(transform),
             &box_shape,
             Vec2::new(f64::from(shadow.offset.0), f64::from(shadow.offset.1)),
             f64::from(shadow.spread),
@@ -1432,13 +1474,26 @@ pub(crate) fn replay_into<S: PaintScene>(
     store: &ResourceStore,
     target: &mut S,
 ) -> Result<ReplayStats, String> {
+    replay_into_scaled(scene_bytes, store, target, 1.0)
+}
+
+/// Replay a scene multiplied by a device scale: CSS-pixel coordinates in, device pixels out.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn replay_into_scaled<S: PaintScene>(
+    scene_bytes: &[u8],
+    store: &ResourceStore,
+    target: &mut S,
+    scale: f64,
+) -> Result<ReplayStats, String> {
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
     let mut resources =
         scene_decode::parse_resources(scene_bytes, &header).map_err(|e| e.to_string())?;
     let ctx = ReplayContext::new(store, &mut resources);
-    let mut composition = scan_layer_composition(scene_bytes, raster_dimensions(&header));
+    let mut composition =
+        scan_layer_composition(scene_bytes, raster_dimensions(&header, 1.0), scale);
     let mut vis = ReplayVisitor {
         scene: target,
+        base: Affine::scale(scale),
         ctx: &ctx,
         missing_fonts: 0,
         missing_images: 0,
@@ -1861,14 +1916,26 @@ const MAX_SINGLE_PASS_DIMENSION: u32 = 4096;
 
 /// A framed scene's rendered size in pixels.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn frame_dimensions(scene: &[u8]) -> Result<(u32, u32), String> {
+fn frame_dimensions(scene: &[u8], scale: f64) -> Result<(u32, u32), String> {
     let header = scene_decode::parse_header(scene).map_err(|e| e.to_string())?;
     let height = if header.render_h > 0 {
         header.render_h
     } else {
         header.viewport_h
     };
-    Ok((header.viewport_w, height))
+    Ok((
+        scaled_px(header.viewport_w, scale),
+        scaled_px(height, scale),
+    ))
+}
+
+/// A CSS-pixel extent in device pixels; a scale of 1 leaves it unchanged.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn scaled_px(css: u32, scale: f64) -> u32 {
+    if scale == 1.0 {
+        return css;
+    }
+    (css as f64 * scale).ceil().min(u32::MAX as f64) as u32
 }
 
 /// Whether a frame must be rasterized in bands: one side above the single-pass cap, or an area
@@ -1881,14 +1948,17 @@ fn needs_banded_raster(width: u32, height: u32) -> bool {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn raster_dimensions(header: &scene_decode::SceneHeader) -> (u32, u32) {
+fn raster_dimensions(header: &scene_decode::SceneHeader, scale: f64) -> (u32, u32) {
     const MAX_DIM: u32 = MAX_SINGLE_PASS_DIMENSION;
     let h = if header.render_h > 0 {
         header.render_h
     } else {
         header.viewport_h
     };
-    (header.viewport_w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM))
+    (
+        scaled_px(header.viewport_w, scale).clamp(1, MAX_DIM),
+        scaled_px(h, scale).clamp(1, MAX_DIM),
+    )
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1896,12 +1966,23 @@ pub(crate) fn replay_to_rgba_with(
     scene_bytes: &[u8],
     store: &ResourceStore,
     slot: &mut Option<CachedRenderer>,
+    buffer: Vec<u8>,
+) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
+    replay_to_rgba_scaled(scene_bytes, store, slot, buffer, 1.0)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn replay_to_rgba_scaled(
+    scene_bytes: &[u8],
+    store: &ResourceStore,
+    slot: &mut Option<CachedRenderer>,
     mut buffer: Vec<u8>,
+    scale: f64,
 ) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
     use anyrender_vello_cpu::{ImageCacheConfig, VelloCpuImageRenderer};
 
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
-    let (w, h) = raster_dimensions(&header);
+    let (w, h) = raster_dimensions(&header, scale);
 
     buffer.clear();
     buffer.resize((w as usize) * (h as usize) * 4, 0);
@@ -1924,7 +2005,7 @@ pub(crate) fn replay_to_rgba_with(
     let mut result: Result<ReplayStats, String> = Ok(ReplayStats::default());
     renderer.render(
         |scene| {
-            result = replay_into(scene_bytes, store, scene);
+            result = replay_into_scaled(scene_bytes, store, scene, scale);
         },
         &mut buffer,
     );
@@ -2354,6 +2435,8 @@ pub struct SceneRasterizer {
     retained: RefCell<Option<RetainedFrame>>,
     scratch: RefCell<Vec<u8>>,
     renderer: RefCell<Option<CachedRenderer>>,
+    /// Device scale factor applied to every frame; partial updates need 1.
+    scale: Cell<f64>,
 }
 
 // Manual RefUnwindSafe is valid in single-threaded Wasm: unwinding drops
@@ -2363,9 +2446,19 @@ impl RefUnwindSafe for SceneRasterizer {}
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneRasterizer {
+    fn scale_factor(&self) -> f64 {
+        let s = self.scale.get();
+        if s > 0.0 {
+            s
+        } else {
+            1.0
+        }
+    }
+
     /// Record a scene once and retain its resources until its bands are dropped.
     fn start_bands(&self, scene: &[u8]) -> Result<SceneRasterBands, String> {
-        let (width, height) = frame_dimensions(scene)?;
+        let scale = self.scale_factor();
+        let (width, height) = frame_dimensions(scene, scale)?;
         if width == 0 || height == 0 {
             return Err("scene dimensions must be nonzero".to_string());
         }
@@ -2382,7 +2475,7 @@ impl SceneRasterizer {
         let mut replay = Ok(ReplayStats::default());
         let store = self.store.borrow();
         let render = anyrender_vello_cpu::VelloCpuImageRenderer::new(width.into(), height.into())
-            .prepare(|painter| replay = replay_into(scene, &store, painter));
+            .prepare(|painter| replay = replay_into_scaled(scene, &store, painter, scale));
         *self.last_stats.borrow_mut() = replay?;
         drop(store);
         Ok(SceneRasterBands {
@@ -2527,6 +2620,21 @@ impl SceneRasterizer {
         SceneRasterizer::default()
     }
 
+    /// Rasterize every following frame at `scale` device pixels per scene pixel, so a scene
+    /// recorded in CSS pixels comes out sharp on a high-density display. Values outside
+    /// `(0, 8]` are ignored. Partial updates apply only at a scale of 1.
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "setScale"))]
+    pub fn set_scale(&self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 && scale <= 8.0 {
+            self.store.borrow_mut().set_decode_scale(scale);
+            if self.scale_factor() != scale {
+                // A retained base at another scale cannot take patches at this one.
+                *self.retained.borrow_mut() = None;
+            }
+            self.scale.set(scale);
+        }
+    }
+
     /// Start a JPEG capture without retaining a full-frame pixel buffer.
     #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "startJpeg"))]
     pub fn start_jpeg(&self, scene: &[u8], quality: u8) -> Result<SceneJpegStream, String> {
@@ -2620,7 +2728,10 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "resetResources")
     )]
     pub fn reset_resources(&self) {
-        *self.store.borrow_mut() = ResourceStore::default();
+        let mut store = self.store.borrow_mut();
+        let scale = store.decode_scale;
+        *store = ResourceStore::default();
+        store.decode_scale = scale;
     }
 
     /// Engine-store image keys awaiting putImageBytes, as decimal
@@ -2784,7 +2895,7 @@ impl SceneRasterizer {
             if retain_key.is_none() && matches!(fmt, ImageFormat::Png | ImageFormat::Jpeg) {
                 // Banding re-walks the scene once per band, so it only pays off for a frame that
                 // cannot be retained whole. Smaller frames keep one replay and the retained slot.
-                let (width, height) = frame_dimensions(scene)?;
+                let (width, height) = frame_dimensions(scene, self.scale_factor())?;
                 if needs_banded_raster(width, height) {
                     return self.encode_banded(scene, fmt, quality, encoded_limit);
                 }
@@ -2802,13 +2913,22 @@ impl SceneRasterizer {
             let (buffer, w, h, stats) = {
                 let _sp = tracing::info_span!("wasm.rasterize.replay").entered();
                 let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
-                replay_to_rgba_with(scene, &store, &mut self.renderer.borrow_mut(), buffer)?
+                replay_to_rgba_scaled(
+                    scene,
+                    &store,
+                    &mut self.renderer.borrow_mut(),
+                    buffer,
+                    self.scale_factor(),
+                )?
             };
             drop(store);
             *self.last_stats.borrow_mut() = stats;
             let _ = omit_background;
             match retain_key {
-                Some(key) if (w as usize) * (h as usize) <= MAX_RETAINED_PIXELS => {
+                Some(key)
+                    if (w as usize) * (h as usize) <= MAX_RETAINED_PIXELS
+                        && self.scale_factor() == 1.0 =>
+                {
                     let mut slot = self.retained.borrow_mut();
                     let mut dirty = None;
                     let frame = match slot.as_mut() {
@@ -3004,6 +3124,9 @@ impl SceneRasterizer {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
+        if self.scale_factor() != 1.0 {
+            return Err("partial updates need a device scale of 1".to_string());
+        }
         let (patch, pw, ph, stats) = replay_to_rgba_with(
             scene,
             &self.store.borrow(),
@@ -4403,6 +4526,72 @@ mod tests {
         assert_eq!(px(5, 5), (0, 0, 255), "outside untouched");
     }
 
+    /// A scene recorded in CSS pixels comes out device-sized, with its geometry scaled.
+    #[test]
+    fn device_scale_multiplies_frame_size_and_geometry() {
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(40, 20, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 255, 255),
+            None,
+            &Rect::new(0.0, 0.0, 40.0, 20.0),
+            AntiAliasing::Enabled,
+        );
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(10.0, 5.0, 20.0, 10.0),
+            AntiAliasing::Enabled,
+        );
+        let scene = rec.finish_framed();
+        let raster = SceneRasterizer::new();
+        raster.set_scale(2.0);
+        let out = raster.rasterize(&scene, "rgba", 0, false);
+        assert_eq!((u32_le(&out[0..4]), u32_le(&out[4..8])), (80, 40));
+        let px = |x: u32, y: u32| {
+            let off = 8 + ((y * 80 + x) * 4) as usize;
+            (out[off], out[off + 1], out[off + 2])
+        };
+        assert_eq!(px(25, 15), (255, 0, 0), "inside the scaled red rect");
+        assert_eq!(px(19, 15), (0, 0, 255), "left of the scaled red rect");
+        assert_eq!(px(25, 21), (0, 0, 255), "below the scaled red rect");
+    }
+
+    /// Fractional scales round the frame up so no CSS pixel is cut off.
+    #[test]
+    fn fractional_device_scale_rounds_frame_size_up() {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(1.5);
+        let out = raster.rasterize(&solid_scene(21, 11, Color::WHITE), "rgba", 0, false);
+        assert_eq!((u32_le(&out[0..4]), u32_le(&out[4..8])), (32, 17));
+    }
+
+    /// Retained-frame partials are device-pixel work, so they stay at a scale of 1.
+    #[test]
+    fn partial_updates_refuse_a_scaled_rasterizer() {
+        let raster = SceneRasterizer::new();
+        let base = solid_scene(W, H, Color::from_rgba8(0, 0, 255, 255));
+        let _ = raster.rasterize_and_retain(&base, "rgba", 80, false, "k", 0xffff_ffff);
+        raster.set_scale(2.0);
+        let patch = solid_scene(20, 10, Color::from_rgba8(255, 0, 0, 255));
+        assert!(!raster.blit_partial(&patch, 0, 0, "k"));
+    }
+
+    /// Out-of-range scales are ignored rather than shrinking or exploding frames.
+    #[test]
+    fn out_of_range_device_scale_is_ignored() {
+        let raster = SceneRasterizer::new();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 9.0] {
+            raster.set_scale(bad);
+        }
+        let out = raster.rasterize(&solid_scene(W, H, Color::WHITE), "rgba", 0, false);
+        assert_eq!((u32_le(&out[0..4]), u32_le(&out[4..8])), (W, H));
+    }
+
     #[test]
     fn rasterize_partial_clamps_offframe_patches() {
         let raster = SceneRasterizer::new();
@@ -4438,20 +4627,16 @@ mod tests {
         assert_buffers_close(&buf, &direct, 0.001);
     }
 
-    fn translucent_overlaps_in_fractional_clip<S: PaintScene>(scene: &mut S) {
+    fn translucent_overlaps_in_fractional_clip<S: PaintScene>(scene: &mut S, base: Affine) {
         scene.fill(
             Fill::NonZero,
-            Affine::IDENTITY,
+            base,
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
             AntiAliasing::Enabled,
         );
-        scene.push_clip_layer(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &Rect::new(20.5, 20.5, 100.5, 80.5),
-        );
+        scene.push_clip_layer(Fill::NonZero, base, &Rect::new(20.5, 20.5, 100.5, 80.5));
         for (rect, rgba) in [
             (Rect::new(10.0, 10.0, 110.0, 90.0), [255, 0, 0, 128]),
             (Rect::new(40.0, 30.0, 130.0, 100.0), [0, 0, 255, 128]),
@@ -4459,7 +4644,7 @@ mod tests {
             let [r, g, b, a] = rgba;
             scene.fill(
                 Fill::NonZero,
-                Affine::IDENTITY,
+                base,
                 Color::from_rgba8(r, g, b, a),
                 None,
                 &rect,
@@ -4469,23 +4654,19 @@ mod tests {
         scene.pop_layer();
     }
 
-    fn dest_out_layer_in_whole_pixel_clip<S: PaintScene>(scene: &mut S) {
+    fn dest_out_layer_in_whole_pixel_clip<S: PaintScene>(scene: &mut S, base: Affine) {
         scene.fill(
             Fill::NonZero,
-            Affine::IDENTITY,
+            base,
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
             AntiAliasing::Enabled,
         );
-        scene.push_clip_layer(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &Rect::new(20.0, 20.0, 100.0, 80.0),
-        );
+        scene.push_clip_layer(Fill::NonZero, base, &Rect::new(20.0, 20.0, 100.0, 80.0));
         scene.fill(
             Fill::NonZero,
-            Affine::IDENTITY,
+            base,
             Color::from_rgba8(255, 0, 0, 255),
             None,
             &Rect::new(10.0, 10.0, 110.0, 90.0),
@@ -4496,14 +4677,55 @@ mod tests {
             Fill::NonZero,
             BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
             1.0,
-            Affine::IDENTITY,
+            base,
             &hole,
             None,
             None,
         );
         scene.fill(
             Fill::NonZero,
-            Affine::IDENTITY,
+            base,
+            Color::BLACK,
+            None,
+            &hole,
+            AntiAliasing::Enabled,
+        );
+        scene.pop_layer();
+        scene.pop_layer();
+    }
+
+    // Odd CSS clip edges land on half device pixels at a scale of 1.5.
+    fn dest_out_layer_in_odd_clip<S: PaintScene>(scene: &mut S, base: Affine) {
+        scene.fill(
+            Fill::NonZero,
+            base,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 0.0, W as f64, H as f64),
+            AntiAliasing::Enabled,
+        );
+        scene.push_clip_layer(Fill::NonZero, base, &Rect::new(21.0, 21.0, 101.0, 81.0));
+        scene.fill(
+            Fill::NonZero,
+            base,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(10.0, 10.0, 110.0, 90.0),
+            AntiAliasing::Enabled,
+        );
+        let hole = Rect::new(40.0, 30.0, 80.0, 60.0);
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+            1.0,
+            base,
+            &hole,
+            None,
+            None,
+        );
+        scene.fill(
+            Fill::NonZero,
+            base,
             Color::BLACK,
             None,
             &hole,
@@ -4514,16 +4736,37 @@ mod tests {
     }
 
     fn replay_diff_from_clip_layers(
-        record: fn(&mut RecordingScene),
-        direct: fn(&mut anyrender_vello_cpu::VelloCpuScenePainter),
+        record: fn(&mut RecordingScene, Affine),
+        direct: fn(&mut anyrender_vello_cpu::VelloCpuScenePainter, Affine),
+    ) -> u8 {
+        replay_diff_from_clip_layers_scaled(record, direct, 1.0)
+    }
+
+    // The scene records in CSS pixels; the replay and the direct render both draw at `scale`.
+    fn replay_diff_from_clip_layers_scaled(
+        record: fn(&mut RecordingScene, Affine),
+        direct: fn(&mut anyrender_vello_cpu::VelloCpuScenePainter, Affine),
+        scale: f64,
     ) -> u8 {
         let mut rec = RecordingScene::for_replay();
         rec.set_viewport(W, H, 0, 0);
-        record(&mut rec);
-        let (replayed, _, _, _) =
-            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
-        let mut layered = vec![0u8; (W as usize) * (H as usize) * 4];
-        VelloCpuImageRenderer::new(W, H).render(direct, &mut layered);
+        record(&mut rec, Affine::IDENTITY);
+        let (replayed, rw, rh, _) = replay_to_rgba_scaled(
+            &rec.finish_framed(),
+            &ResourceStore::default(),
+            &mut None,
+            Vec::new(),
+            scale,
+        )
+        .unwrap();
+        let (dw, dh) = (
+            (W as f64 * scale).ceil() as u32,
+            (H as f64 * scale).ceil() as u32,
+        );
+        assert_eq!((rw, rh), (dw, dh));
+        let mut layered = vec![0u8; (dw as usize) * (dh as usize) * 4];
+        VelloCpuImageRenderer::new(dw, dh)
+            .render(|s| direct(s, Affine::scale(scale)), &mut layered);
         replayed
             .iter()
             .zip(&layered)
@@ -4554,45 +4797,24 @@ mod tests {
 
     // Two whole-pixel path clips, as CSS `clip-path` on a sharp box records them; only the
     // first holds a mask layer.
-    fn mask_in_one_of_two_path_clips<S: PaintScene>(scene: &mut S) {
+    fn mask_in_one_of_two_path_clips<S: PaintScene>(scene: &mut S, base: Affine) {
         let clip = |x: f64| Rect::new(x, 20.0, x + 60.0, 80.0).to_path(0.1);
         let aa = AntiAliasing::Enabled;
         let white = Rect::new(0.0, 0.0, W as f64, H as f64);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &white,
-            aa,
-        );
-        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip(10.0));
+        scene.fill(Fill::NonZero, base, Color::WHITE, None, &white, aa);
+        scene.push_clip_layer(Fill::NonZero, base, &clip(10.0));
         let red = Color::from_rgba8(255, 0, 0, 255);
-        scene.fill(Fill::NonZero, Affine::IDENTITY, red, None, &white, aa);
+        scene.fill(Fill::NonZero, base, red, None, &white, aa);
         let hole = Rect::new(30.0, 40.0, 50.0, 60.0).to_path(0.1);
-        scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &hole);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &white,
-            aa,
-        );
+        scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, base, &hole);
+        scene.fill(Fill::NonZero, base, Color::BLACK, None, &white, aa);
         scene.pop_layer();
         scene.pop_layer();
-        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip(90.0));
+        scene.push_clip_layer(Fill::NonZero, base, &clip(90.0));
         let translucent = Color::from_rgba8(0, 0, 255, 128);
         for dx in [0.0, 15.0] {
             let overlap = Rect::new(95.0 + dx, 25.0, 130.0 + dx, 75.0);
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                translucent,
-                None,
-                &overlap,
-                aa,
-            );
+            scene.fill(Fill::NonZero, base, translucent, None, &overlap, aa);
         }
         scene.pop_layer();
     }
@@ -4601,8 +4823,8 @@ mod tests {
     fn a_mask_keeps_only_its_own_clip_a_layer() {
         let mut rec = RecordingScene::for_replay();
         rec.set_viewport(W, H, 0, 0);
-        mask_in_one_of_two_path_clips(&mut rec);
-        let scan = scan_layer_composition(&rec.finish_framed(), (W, H));
+        mask_in_one_of_two_path_clips(&mut rec, Affine::IDENTITY);
+        let scan = scan_layer_composition(&rec.finish_framed(), (W, H), 1.0);
         assert_eq!(scan.clip_needs_layer, vec![true, false]);
 
         let worst = replay_diff_from_clip_layers(
@@ -5078,6 +5300,87 @@ mod tests {
         }
         batch.extend_from_slice(info.wire_bytes.data());
         assert_eq!(store.put_batch(&batch), 1);
+    }
+
+    #[test]
+    fn whole_pixel_rect_detection_follows_the_device_scale() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            vec![
+                DecodedPathEl::Move { x: x0, y: y0 },
+                DecodedPathEl::Line { x: x1, y: y0 },
+                DecodedPathEl::Line { x: x1, y: y1 },
+                DecodedPathEl::Line { x: x0, y: y1 },
+                DecodedPathEl::Close,
+            ]
+        };
+        let id = DecodedTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let base = Affine::scale(1.5);
+        assert!(is_whole_pixel_rect(
+            base,
+            id,
+            &rect(20.0, 20.0, 100.0, 80.0)
+        ));
+        assert!(!is_whole_pixel_rect(
+            base,
+            id,
+            &rect(21.0, 20.0, 100.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn clip_layers_replay_within_rounding_at_a_fractional_scale() {
+        type R = fn(&mut RecordingScene, Affine);
+        type D = fn(&mut anyrender_vello_cpu::VelloCpuScenePainter, Affine);
+        let cases: [(R, D); 3] = [
+            (
+                translucent_overlaps_in_fractional_clip,
+                translucent_overlaps_in_fractional_clip,
+            ),
+            (
+                dest_out_layer_in_whole_pixel_clip,
+                dest_out_layer_in_whole_pixel_clip,
+            ),
+            (dest_out_layer_in_odd_clip, dest_out_layer_in_odd_clip),
+        ];
+        for (i, (record, direct)) in cases.into_iter().enumerate() {
+            let worst = replay_diff_from_clip_layers_scaled(record, direct, 1.5);
+            assert!(worst <= CLIP_ROUNDING, "case {i} is off by {worst}");
+        }
+    }
+
+    #[test]
+    fn image_decodes_at_a_larger_mip_at_a_larger_scale() {
+        let (w, h) = (1024u32, 1024u32);
+        let rgba = vec![200u8; (w * h * 4) as usize];
+        let enc = encoded_image(png_bytes(&rgba, w, h), w, h);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        let brush = ImageBrush {
+            image: enc,
+            sampler: image_sampler(),
+        };
+        rec.fill(
+            Fill::NonZero,
+            Affine::scale(100.0 / 1024.0),
+            brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, w as f64, h as f64),
+            AntiAliasing::Enabled,
+        );
+        let images = rec.drain_rbi_images();
+        let (hash, info) = &images[0];
+        assert_eq!((info.needed_w, info.needed_h), (100, 100));
+        let decoded_side = |scale: f64| {
+            let mut store = ResourceStore::default();
+            store.set_decode_scale(scale);
+            put_image_batch(&mut store, *hash, info);
+            let img = store.images.get(hash).unwrap();
+            (img.width, img.height)
+        };
+        assert_eq!(decoded_side(1.0), (128, 128));
+        assert_eq!(decoded_side(2.0), (256, 256));
+        // Never above the intrinsic size.
+        assert_eq!(decoded_side(8.0), (1024, 1024));
     }
 
     #[test]
