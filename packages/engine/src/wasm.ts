@@ -164,9 +164,11 @@ export function renderHtmlToImage(
   height: number,
   format: "png" | "jpeg" | "webp",
   quality: number,
+  // Device pixels per CSS pixel; width and height stay in CSS pixels.
+  scale = 1,
 ): Uint8Array {
   ensureInit();
-  return ks_render_html_to_image(html, baseUrl, width, height, format, quality);
+  return ks_render_html_to_image(html, baseUrl, width, height, format, quality, scale);
 }
 
 export function stripFontForShaping(bytes: Uint8Array): Uint8Array | undefined {

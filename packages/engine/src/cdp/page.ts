@@ -74,6 +74,7 @@ import {
   clampViewport,
   DEFAULT_VIEWPORT_HEIGHT,
   DEFAULT_VIEWPORT_WIDTH,
+  MAX_DEVICE_SCALE_FACTOR,
   MAX_SIDE,
 } from "./viewport.ts";
 import {
@@ -364,6 +365,29 @@ function getRendererManager(ctx: DispatchCtx, target?: TargetState): PageRendere
   return ctx.browser.rendererManager;
 }
 
+// A screencast frame is the viewport at the emulated device pixel ratio, as in Chrome, where the
+// frame is the device-pixel viewport capped by maxWidth and maxHeight. A frame also stays inside
+// a 4K device-pixel budget, so a large viewport at a high ratio is not encoded at 8x.
+const SCREENCAST_PIXEL_BUDGET = 3840 * 2160;
+
+// Largest scale at or below `scale` whose ceil(css * s) frame fits the pixel budget.
+function fitScaleToBudget(cssW: number, cssH: number, scale: number, budget: number): number {
+  let s = Math.min(scale, Math.sqrt(budget / (cssW * cssH)));
+  for (let i = 0; i < 8 && Math.ceil(cssW * s) * Math.ceil(cssH * s) > budget; i++) {
+    s *= 0.999;
+  }
+  return s;
+}
+
+function screencastScale(target: TargetState): number {
+  const dsf = Math.min(target.deviceScaleFactor || 1, MAX_DEVICE_SCALE_FACTOR);
+  const w = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
+  const h = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
+  const budgetScale = fitScaleToBudget(w, h, dsf, SCREENCAST_PIXEL_BUDGET);
+  // Never drop below CSS resolution unless the emulated ratio itself is below it.
+  return Math.min(dsf, Math.max(budgetScale, Math.min(dsf, 1)));
+}
+
 async function renderViaPageRenderer(
   ctx: DispatchCtx,
   target: TargetState,
@@ -377,6 +401,7 @@ async function renderViaPageRenderer(
     partialKey?: string;
     encodedLimit?: number;
     images?: "raw" | "encoded";
+    scale?: number;
   },
 ): Promise<
   | {
@@ -425,10 +450,25 @@ async function renderViaPageRenderer(
 type ScreenshotFormat = "png" | "jpeg" | "webp";
 
 interface ScreenshotCapture {
+  // The clip stays in CSS pixels; `width` and `height` are the image's device pixels.
   clip: { x: number; y: number; width: number; height: number } | null;
   fullDocument: boolean;
   width: number;
   height: number;
+  // Device pixels per CSS pixel in the image.
+  scale: number;
+}
+
+// Chrome's rule: image pixels per CSS pixel are clip.scale times the emulated device pixel
+// ratio. Playwright's `scale: "css"` sends 1 / deviceScaleFactor and gets CSS-pixel output.
+function screenshotScale(
+  clip: Protocol.Page.Viewport | undefined,
+  deviceScaleFactor: number,
+): number {
+  const ratio = Math.min(deviceScaleFactor || 1, MAX_DEVICE_SCALE_FACTOR);
+  const scale = clip?.scale === undefined ? ratio : clip.scale * ratio;
+  // Snap float noise such as 0.5 * 2.0000000001 so a CSS-size capture stays exactly 1.
+  return Math.abs(scale - 1) < 1e-9 ? 1 : scale;
 }
 
 function readScreenshotClipRect(
@@ -444,15 +484,21 @@ function readScreenshotClipRect(
     : null;
 }
 
-// Rendering is in CSS pixels, so a clip scale only works when it cancels the emulated device
-// pixel ratio. Playwright's `scale: "css"` sends exactly that (1 / deviceScaleFactor).
+// The rasterizer takes any scale in (0, MAX_DEVICE_SCALE_FACTOR]; anything else is refused
+// rather than silently rendered at another scale.
 function assertSupportedClipScale(
   clip: Protocol.Page.Viewport | undefined,
   deviceScaleFactor: number,
 ): void {
-  if (!clip || clip.scale === undefined || clip.scale === 1) return;
-  if (clip.scale * (deviceScaleFactor || 1) === 1) return;
-  throw new Error("Page.captureScreenshot failed: clip.scale other than 1 is not supported");
+  if (!clip || clip.scale === undefined) return;
+  if (typeof clip.scale !== "number" || !Number.isFinite(clip.scale) || clip.scale <= 0) {
+    throw new Error("Page.captureScreenshot failed: clip.scale must be a positive number");
+  }
+  if (screenshotScale(clip, deviceScaleFactor) > MAX_DEVICE_SCALE_FACTOR) {
+    throw new Error(
+      `Page.captureScreenshot failed: clip.scale times deviceScaleFactor exceeds ${MAX_DEVICE_SCALE_FACTOR}`,
+    );
+  }
 }
 
 // A clip wins; otherwise a beyond-viewport capture spans the document, and the viewport is the
@@ -468,11 +514,17 @@ async function resolveScreenshotCapture(
   const clip =
     requestedClip ??
     (metrics ? { x: 0, y: 0, width: metrics.contentWidth, height: metrics.contentHeight } : null);
+  const scale = screenshotScale(params?.clip, target.deviceScaleFactor);
   return {
     clip,
     fullDocument,
-    width: Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH),
-    height: Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT),
+    width: Math.ceil(
+      Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH) * scale,
+    ),
+    height: Math.ceil(
+      Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT) * scale,
+    ),
+    scale,
   };
 }
 
@@ -685,8 +737,8 @@ function firstConsoleWarningOrError(entries: ConsoleEntry[] | undefined): string
   return null;
 }
 
-// Kitesurf has no pinch zoom and ignores deviceScaleFactor, so scale and zoom
-// are 1 and the deprecated device-pixel fields equal the CSS ones.
+// Kitesurf has no pinch zoom, so scale and zoom are 1 and the deprecated device-pixel fields
+// equal the CSS ones.
 function layoutMetricsResponse(
   m: QueryDomResult<"layoutMetrics">,
 ): Protocol.Page.GetLayoutMetricsResponse {
@@ -1066,6 +1118,7 @@ export const pageDomain = defineDomain("Page", {
             ...(clip ? { clip } : {}),
             ...(clip && capture.fullDocument ? { documentCrop: true } : {}),
             encodedLimit: MAX_SCREENSHOT_ENCODED_BYTES,
+            ...(capture.scale !== 1 ? { scale: capture.scale } : {}),
             ...(ctx.browser.screencasts.has(target.targetId)
               ? {}
               : { partialKey: partialKeyFor(ctx, target) }),
@@ -1129,8 +1182,22 @@ export const pageDomain = defineDomain("Page", {
         }
         const width = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
         const height = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
+        // This path rasterizes the whole viewport unbanded in the engine isolate and ignores the
+        // clip, so bound it by its own budget, falling back to CSS resolution.
+        const fallbackScale = Math.max(
+          1,
+          fitScaleToBudget(width, height, capture.scale, SCREENCAST_PIXEL_BUDGET),
+        );
         const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(html, pageUrl, width, height, format, quality);
+        const bytes = renderHtmlToImage(
+          html,
+          pageUrl,
+          width,
+          height,
+          format,
+          quality,
+          Math.min(capture.scale, fallbackScale),
+        );
         if (bytes.length === 0) {
           return {
             data: TINY_TRANSPARENT_PNG_B64,
@@ -1386,6 +1453,7 @@ export const pageDomain = defineDomain("Page", {
               width: maxWidth,
               height: maxHeight,
               mobile: target.viewportMobile,
+              deviceScaleFactor: target.deviceScaleFactor,
             });
           } catch {}
         }
@@ -2817,6 +2885,7 @@ async function pushNavigateToPageScriptInner(
           width: target.viewportWidth,
           height: target.viewportHeight,
           mobile: target.viewportMobile,
+          deviceScaleFactor: target.deviceScaleFactor,
         });
       } catch {}
     }
@@ -6159,6 +6228,7 @@ async function screencastLoop(
           state.configurationVersion === renderConfigurationVersion &&
           state.appliedConfigurationVersion === renderConfigurationVersion;
         if (!renderIsCurrent()) break dispatch;
+        const frameScale = screencastScale(target);
         const render: InFlightRender = {
           seq: pump?.seq ?? -1,
           settled: false,
@@ -6168,6 +6238,7 @@ async function screencastLoop(
             omitBackground: false,
             sinceSeq: state.lastRenderedMutationSeq,
             partialKey: partialKeyFor(ctx, target),
+            ...(frameScale !== 1 ? { scale: frameScale } : {}),
           }),
           isCurrent: renderIsCurrent,
         };

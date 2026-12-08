@@ -23,6 +23,8 @@ export interface RenderFrameOpts {
   // The clip is a crop of the whole document, so fixed boxes anchor at its origin.
   documentCrop?: boolean;
   partialKey?: string;
+  // Device pixels per CSS pixel for the output image; absent means 1. Scaled frames skip partials.
+  scale?: number;
   // Rejects a frame whose encoded image would exceed this many bytes.
   encodedLimit?: number;
   // "encoded" opts out of the renderer's default raw RGBA transport.

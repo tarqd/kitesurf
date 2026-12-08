@@ -16,7 +16,7 @@ const UNBANDED_RENDERER_HASHES = {
 } as const;
 
 const VIEWPORT = { width: 1280, height: 720 };
-const UNSUPPORTED_CLIP_SCALES = [0, -1, 2, Number.NaN];
+const UNSUPPORTED_CLIP_SCALES = [0, -1, Number.NaN];
 const OVERSIZED_IMAGE_SIDE = 2100;
 
 function pngDimensions(data: string): number[] {
@@ -81,7 +81,7 @@ test("captures full content and tall clips without changing the viewport", async
   expect(pngDimensions(clip.data)).toEqual([1280, 6000]);
 }, 120_000);
 
-test("rejects clip scales other than 1", async ({ page, cdpSession }) => {
+test("rejects clip scales that are not positive numbers", async ({ page, cdpSession }) => {
   await page.setViewport(VIEWPORT);
   await setContent(page, tallPage(15_000));
 
@@ -90,8 +90,44 @@ test("rejects clip scales other than 1", async ({ page, cdpSession }) => {
       cdpSession.send("Page.captureScreenshot", {
         clip: { x: 0, y: 0, width: 1280, height: 100, scale },
       }),
-    ).rejects.toThrow("clip.scale other than 1 is not supported");
+    ).rejects.toThrow("clip.scale must be a positive number");
   }
+  await expect(
+    cdpSession.send("Page.captureScreenshot", {
+      clip: { x: 0, y: 0, width: 100, height: 100, scale: 9 },
+    }),
+  ).rejects.toThrow("clip.scale times deviceScaleFactor exceeds 8");
+}, 120_000);
+
+test("renders at any clip scale, multiplied by the device pixel ratio", async ({
+  page,
+  cdpSession,
+}) => {
+  await page.setViewport(VIEWPORT);
+  await setContent(page, tallPage(3000));
+  const shot = async (scale: number) =>
+    pngDimensions(
+      (
+        await cdpSession.send("Page.captureScreenshot", {
+          clip: { x: 0, y: 0, width: 400, height: 300, scale },
+        })
+      ).data,
+    );
+  expect(await shot(0.25)).toEqual([100, 75]);
+  expect(await shot(1.5)).toEqual([600, 450]);
+  await cdpSession.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 720,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+  expect(await shot(0.3)).toEqual([240, 180]);
+  await cdpSession.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 720,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
 }, 120_000);
 
 test("rejects clips past the raster and WebP limits", async ({ page, cdpSession }) => {
@@ -137,12 +173,11 @@ test("accepts the clip scale Playwright sends for a css-scale screenshot", async
   });
   expect(pngDimensions(cssScale.data)).toEqual([200, 100]);
 
-  // A scale that does not cancel the emulated ratio stays unsupported.
-  await expect(
-    cdpSession.send("Page.captureScreenshot", {
-      clip: { x: 0, y: 0, width: 200, height: 100, scale: 0.25 },
-    }),
-  ).rejects.toThrow("clip.scale other than 1 is not supported");
+  // Any other scale multiplies the emulated ratio, as in Chrome.
+  const quarter = await cdpSession.send("Page.captureScreenshot", {
+    clip: { x: 0, y: 0, width: 200, height: 100, scale: 0.25 },
+  });
+  expect(pngDimensions(quarter.data)).toEqual([100, 50]);
   await cdpSession.send("Emulation.setDeviceMetricsOverride", {
     width: 1280,
     height: 720,

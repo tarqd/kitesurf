@@ -90,6 +90,8 @@ export interface KitesurfInternalState {
 
   viewportW: number;
   viewportH: number;
+  // window.devicePixelRatio: the emulated device pixel ratio, 1 unless a client overrides it.
+  devicePixelRatio: number;
 
   dispatchingUserEvent: boolean;
 
@@ -164,6 +166,7 @@ export function createInternalState(): KitesurfInternalState {
     markRenamed: null,
     viewportW: DEFAULT_VIEWPORT_WIDTH_PX,
     viewportH: DEFAULT_VIEWPORT_HEIGHT_PX,
+    devicePixelRatio: 1,
     dispatchingUserEvent: false,
     pendingSubmitNav: null,
     frameContext: null,

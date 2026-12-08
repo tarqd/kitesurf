@@ -356,7 +356,12 @@ export interface QueryDomMethods {
     result: { sheets?: EnumeratedStyleSheet[]; error?: string };
   };
   setViewport: {
-    args: { width: number | null; height: number | null; mobile?: boolean };
+    args: {
+      width: number | null;
+      height: number | null;
+      mobile?: boolean;
+      deviceScaleFactor?: number;
+    };
     result: {
       ok?: boolean;
       width?: number;

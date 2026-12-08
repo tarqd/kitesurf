@@ -275,6 +275,7 @@ rust_library(
 use_repo(crate, "crates", "crates_cli", "crates_memprof", "crates_renderer", "crates_rust_check", "crates_scene_host")
 use_repo(
     crate,
+    "crates__anyrender_vello_cpu-0.19.0",
     "crates__boa_gc-0.22.0",
     "crates__boa_interner-0.22.0",
     "crates__slotmap-1.1.1",

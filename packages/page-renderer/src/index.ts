@@ -85,6 +85,12 @@ const rasterizer = new SceneRasterizer();
 
 let retainedKey = "";
 let retainedSeq = -1;
+let retainedScale = 1;
+// A scaled frame that is not the retained base (fractional, or over the retain cap) still lets
+// an idle poll compare scenes: the last such frame's scene per caller key. Keyless renders
+// leave it alone.
+const lastScaled = new Map<string, { scale: number; scene: Uint8Array }>();
+const LAST_SCALED_KEYS = 8;
 let retainedScene: Uint8Array | null = null;
 // A scene still changes when an animation runs where the viewport can't show
 // it, so a poll that encodes the same image answers unchanged. The scroll
@@ -614,7 +620,14 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
     const phases: string[] = [];
     const timed = makePhaseTimer(phases);
     enterResourceScope(opts.scope);
+    // The rasterizer is shared, so every frame sets its scale, including a return to 1.
+    const scale =
+      typeof opts.scale === "number" && Number.isFinite(opts.scale) && opts.scale > 0
+        ? opts.scale
+        : 1;
+    rasterizer.setScale(scale);
     const partialKey =
+      Number.isInteger(scale) &&
       typeof opts.partialKey === "string" &&
       opts.partialKey.length > 0 &&
       !opts.clip &&
@@ -625,6 +638,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
     const baseValid =
       partialKey !== "" &&
       retainedKey === partialKey &&
+      retainedScale === scale &&
       retainedSeq >= 0 &&
       rasterizer.retainedFrameKey() === partialKey;
     let recordReply: Awaited<ReturnType<RenderPort["recordScene"]>>;
@@ -680,6 +694,27 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
     ) {
       phases.push("sameScene");
       retainedSeq = seq;
+      return { unchanged: true, seq, scrollX, scrollY };
+    }
+    // Any scaled frame that is not the retained base (fractional, or over the retain cap) still
+    // answers an idle poll by comparing scenes.
+    const scaledKey =
+      scale !== 1 &&
+      !baseValid &&
+      !opts.clip &&
+      opts.omitBackground !== true &&
+      typeof opts.partialKey === "string"
+        ? opts.partialKey
+        : "";
+    const previousScaled = scaledKey !== "" ? lastScaled.get(scaledKey) : undefined;
+    if (
+      previousScaled !== undefined &&
+      typeof opts.sinceSeq === "number" &&
+      opts.sinceSeq >= 0 &&
+      previousScaled.scale === scale &&
+      sameBytes(previousScaled.scene, scene)
+    ) {
+      phases.push("sameScene");
       return { unchanged: true, seq, scrollX, scrollY };
     }
     const patches = recordReply?.patches ?? [];
@@ -767,10 +802,12 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
         scrollY,
       };
     }
+    let held = false;
     if (partialKey !== "") {
-      const held = retainsFrame && rasterizer.retainedFrameKey() === partialKey;
+      held = retainsFrame && rasterizer.retainedFrameKey() === partialKey;
       retainedKey = held ? partialKey : "";
       retainedSeq = held ? seq : -1;
+      retainedScale = scale;
       retainedScene = held && !isPartial ? scene : null;
       const previous = retainedImage;
       retainedImage = held ? { bytes, scrollX, scrollY } : null;
@@ -784,6 +821,15 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
       ) {
         phases.push("sameImage");
         return { unchanged: true, phases, seq, scrollX, scrollY };
+      }
+    }
+    if (scaledKey !== "" && held) {
+      lastScaled.delete(scaledKey);
+    } else if (scaledKey !== "") {
+      lastScaled.delete(scaledKey);
+      lastScaled.set(scaledKey, { scale, scene });
+      if (lastScaled.size > LAST_SCALED_KEYS) {
+        lastScaled.delete(lastScaled.keys().next().value as string);
       }
     }
     return { bytes, info, phases, seq, scrollX, scrollY };

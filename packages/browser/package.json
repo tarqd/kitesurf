@@ -9,7 +9,10 @@
     "build": "node scripts/build.mjs",
     "serve": "node scripts/serve.mjs",
     "test": "node scripts/build.mjs && playwright test",
-    "types": "tsc --noEmit && tsc --noEmit -p src/engine-host/tsconfig.json && tsc --noEmit -p proxy-worker/tsconfig.json"
+    "types": "tsc --noEmit && tsc --noEmit -p src/engine-host/tsconfig.json && tsc --noEmit -p proxy-worker/tsconfig.json && tsc --noEmit -p demo/tsconfig.json",
+    "demo:build": "node demo/build.mjs",
+    "demo:dev": "node demo/build.mjs && wrangler dev -c demo/wrangler.jsonc --ip 127.0.0.1 --port 8787 --local-upstream 127.0.0.1:8787 --var ALLOW_ORIGIN:http://127.0.0.1:8787",
+    "demo:deploy": "node demo/build.mjs && wrangler deploy -c demo/wrangler.jsonc"
   },
   "dependencies": {
     "@kitesurf/dom-shim": "workspace:*",
@@ -23,6 +26,7 @@
   "devDependencies": {
     "@playwright/test": "1.63.0",
     "esbuild": "^0.27.0",
-    "typescript": "^5.6.0"
+    "typescript": "^5.6.0",
+    "wrangler": "^4.168.0"
   }
 }

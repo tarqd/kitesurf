@@ -7527,6 +7527,9 @@ function queryDomSetViewport(
     const internalState = getInternalState();
     internalState.viewportW = viewportWidth;
     internalState.viewportH = viewportHeight;
+    const ratio = queryArgs?.deviceScaleFactor;
+    internalState.devicePixelRatio =
+      typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
   } catch {}
   try {
     pageState.dom.setViewport(viewportWidth, viewportHeight);

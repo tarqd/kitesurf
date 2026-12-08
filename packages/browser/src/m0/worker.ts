@@ -163,7 +163,7 @@ const decodePng = async function (png: Uint8Array): Promise<ImageData> {
 const render = async function (id: number, html: string, width: number, height: number) {
   const t0 = performance.now();
   // Parse, style, layout and raster in one core call. Fonts are the registered UA faces.
-  const png = ks_render_html_to_image(html, BASE_URL, width, height, "png", 90);
+  const png = ks_render_html_to_image(html, BASE_URL, width, height, "png", 90, 1);
   const coreMs = performance.now() - t0;
   // The core API reports an empty image with no error text; the Rust message is not exposed.
   if (png.byteLength === 0) throw new Error("core returned no image (error text not exposed)");
@@ -202,7 +202,7 @@ const panicProbe = function (id: number): void {
     const nodeCount = dom.nodeCount();
     let terminated = false;
     try {
-      ks_render_html_to_image("<p>after</p>", BASE_URL, 8, 8, "png", 90);
+      ks_render_html_to_image("<p>after</p>", BASE_URL, 8, 8, "png", 90, 1);
     } catch (e) {
       terminated = true;
       message += ` | after-panic render: ${String(e)}`;

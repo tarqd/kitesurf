@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tarq <code@tarq.io>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Snap blurred shadow quadrants to the device grid at any scale
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pixel_grid only recognised translate-only transforms, so at a device scale
+other than 1 an outset box shadow whose corners differ split its quadrants off
+the pixel grid, and the shared row came out lighter than its neighbours again.
+Accept any axis-aligned positive scale and snap in device space, then map the
+split and the outer bounds back to user space. A translation alone has scale 1
+and snaps as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: tarq <code@tarq.io>
+---
+ src/scene.rs | 74 +++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 60 insertions(+), 14 deletions(-)
+
+diff --git a/src/scene.rs b/src/scene.rs
+index 66c22a2..1b7a939 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -604,30 +604,33 @@ fn blurred_shadow_quadrants(
+     transform: Affine,
+ ) -> [(Rect, Rect, f64); 4] {
+     // Clips that abut off the pixel grid both anti-alias the shared row, which then comes out
+-    // lighter than its neighbours; under a translation, put the splits on the grid.
++    // lighter than its neighbours; under an axis-aligned scale and translation, put the splits
++    // on the grid.
+     let grid = pixel_grid(transform);
+-    let straight = |a0: f64, a1: f64, b0: f64, b1: f64, offset: Option<f64>| {
++    let straight = |a0: f64, a1: f64, b0: f64, b1: f64, grid: Option<(f64, f64)>| {
+         let (lo, hi) = (a0.max(b0), a1.min(b1));
+         let mid = if lo <= hi {
+             (lo + hi) / 2.0
+         } else {
+             (a0 + a1 + b0 + b1) / 4.0
+         };
+-        offset.map_or(mid, |o| (mid + o).round() - o)
++        grid.map_or(mid, |(scale, offset)| {
++            ((scale * mid + offset).round() - offset) / scale
++        })
+     };
+     let split_x = straight(
+         rect.x0 + r.top_left.x,
+         rect.x1 - r.top_right.x,
+         rect.x0 + r.bottom_left.x,
+         rect.x1 - r.bottom_right.x,
+-        grid.map(|g| g.x),
++        grid.map(|g| (g.scale.x, g.offset.x)),
+     );
+     let split_y = straight(
+         rect.y0 + r.top_left.y,
+         rect.y1 - r.bottom_left.y,
+         rect.y0 + r.top_right.y,
+         rect.y1 - r.bottom_right.y,
+-        grid.map(|g| g.y),
++        grid.map(|g| (g.scale.y, g.offset.y)),
+     );
+     let bounds = rect.inflate(4.0 * std_dev + 1.0, 4.0 * std_dev + 1.0);
+     let bounds = grid.map_or(bounds, |g| snap_out(bounds, g));
+@@ -644,19 +647,31 @@ fn blurred_shadow_quadrants(
+     ]
+ }
+ 
+-/// Where the device pixel grid sits in `transform`'s space, if `transform` only translates.
+-fn pixel_grid(transform: Affine) -> Option<kurbo::Vec2> {
++/// The device pixel grid in a transform's user space: device = scale * user + offset.
++#[derive(Clone, Copy)]
++struct PixelGrid {
++    scale: kurbo::Vec2,
++    offset: kurbo::Vec2,
++}
++
++/// Where the device pixel grid sits in `transform`'s space, if `transform` is an axis-aligned
++/// positive scale plus a translation (a translation alone has scale 1).
++fn pixel_grid(transform: Affine) -> Option<PixelGrid> {
+     let [a, b, c, d, e, f] = transform.as_coeffs();
+-    (a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0).then_some(kurbo::Vec2::new(e, f))
++    (b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0).then_some(PixelGrid {
++        scale: kurbo::Vec2::new(a, d),
++        offset: kurbo::Vec2::new(e, f),
++    })
+ }
+ 
+-/// `rect` grown outward to the device pixel grid at `grid`.
+-fn snap_out(rect: Rect, grid: kurbo::Vec2) -> Rect {
++/// `rect` grown outward to the device pixel grid.
++fn snap_out(rect: Rect, grid: PixelGrid) -> Rect {
++    let (s, o) = (grid.scale, grid.offset);
+     Rect::new(
+-        (rect.x0 + grid.x).floor() - grid.x,
+-        (rect.y0 + grid.y).floor() - grid.y,
+-        (rect.x1 + grid.x).ceil() - grid.x,
+-        (rect.y1 + grid.y).ceil() - grid.y,
++        ((s.x * rect.x0 + o.x).floor() - o.x) / s.x,
++        ((s.y * rect.y0 + o.y).floor() - o.y) / s.y,
++        ((s.x * rect.x1 + o.x).ceil() - o.x) / s.x,
++        ((s.y * rect.y1 + o.y).ceil() - o.y) / s.y,
+     )
+ }
+ 
+@@ -1054,6 +1069,37 @@ mod box_shadow_tests {
+         }
+     }
+ 
++    #[test]
++    fn blurred_corner_quadrants_meet_without_a_seam_when_scaled() {
++        // The quadrants split at 74.6 CSS px of the 20..121.2 rect: device row 149.2 at 2x and
++        // 111.9 at 1.5x, both off the pixel grid before snapping.
++        let radii = NonUniformRoundedRectRadii {
++            top_left: Vec2::new(8.0, 8.0),
++            top_right: Vec2::new(8.0, 8.0),
++            bottom_right: Vec2::ZERO,
++            bottom_left: Vec2::ZERO,
++        };
++        let shape = NonUniformRoundedRect::new(Rect::new(20.0, 20.0, 120.0, 121.2), radii);
++        for (factor, size, split) in [(2.0, 280_u32, 149_usize), (1.5, 210, 112)] {
++            let buffer = render_to_buffer::<VelloCpuImageRenderer, _>(
++                |scene| {
++                    let kind = BoxShadowKind::Outset;
++                    let scale = Affine::scale(factor);
++                    scene.draw_box_shadow(scale, &shape, Vec2::ZERO, 0.0, 4.0, RED, kind);
++                },
++                size,
++                size,
++            );
++            let width = size as usize;
++            let alpha = |x: usize, y: usize| i32::from(buffer[(y * width + x) * 4 + 3]);
++            let (left, right) = ((20.0 * factor) as usize, (120.0 * factor) as usize);
++            for x in [left - 2, left, right, right + 2] {
++                let rows: Vec<i32> = (split - 2..=split + 2).map(|y| alpha(x, y)).collect();
++                assert!(rows.iter().all(|a| (a - rows[2]).abs() <= 1), "{factor}x x={x}: {rows:?}");
++            }
++        }
++    }
++
+     #[test]
+     fn unblurred_inset_shadow_surrounds_hole() {
+         let buffer = render_unblurred(

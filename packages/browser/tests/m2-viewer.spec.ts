@@ -11,6 +11,7 @@ interface ViewerApi {
   load(input: string): Promise<void>;
   evaluate(expression: string): Promise<unknown>;
   resize(width: number, height: number): Promise<void>;
+  setPixelRatio(ratio: number): Promise<void>;
   page(method: string, params?: object): Promise<Record<string, any>>;
   client: { send(method: string, params?: object): Promise<Record<string, any>> };
 }
@@ -214,6 +215,96 @@ test.describe("viewer canvas shows the page live and forwards input", () => {
     await expect.poll(() => evaluate(page, "scrollY")).toBe(before + (80 + 600) * perPixel);
   });
 
+  test("touch scrolls with a drag, keeps going after a fling and clicks on a tap", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;height:5000px;background:#3366cc"><button style="position:absolute;left:100px;top:100px;width:200px;height:100px"
+        onclick="log.push('tap')">go</button>${LOG}`,
+    );
+    await close(page, 600, 400, BLUE);
+    const box = (await page.locator("#screen").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + x, y: box.y + y }],
+      });
+
+    await touch("touchStart", 200, 150);
+    await touch("touchEnd");
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("tap");
+
+    // A drag that rests before lifting scrolls by its own length and no further.
+    await touch("touchStart", 400, 500);
+    for (let y = 480; y >= 300; y -= 20) await touch("touchMove", 400, y);
+    await page.waitForTimeout(300);
+    await touch("touchEnd");
+    await expect.poll(() => evaluate(page, "scrollY")).toBeGreaterThan(0);
+    await page.waitForTimeout(500);
+    const dragged = (await evaluate(page, "scrollY")) as number;
+    const perPixel = dragged / 200;
+    expect(perPixel).toBeGreaterThan(0);
+
+    // A quick flick carries on after the finger is gone.
+    await touch("touchStart", 400, 500);
+    for (let y = 440; y >= 380; y -= 30) await touch("touchMove", 400, y);
+    await touch("touchEnd");
+    await expect
+      .poll(() => evaluate(page, "scrollY"), { timeout: 5_000 })
+      .toBeGreaterThan(dragged + 120 * perPixel);
+    expect(await evaluate(page, "log.join()")).toBe("tap");
+  });
+
+  test("a tap on a text field opens the keyboard, and typing on it reaches the page", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;background:#3366cc"><input id="f" style="position:absolute;left:100px;top:100px;width:300px;height:60px"
+        onkeydown="log.push(event.key)"><p style="position:absolute;left:100px;top:300px">text</p>${LOG}`,
+    );
+    await close(page, 600, 400, BLUE);
+    const box = (await page.locator("#screen").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const tap = async (x: number, y: number) => {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: box.x + x, y: box.y + y }],
+      });
+      await page.waitForTimeout(150);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    const typingField = () =>
+      page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+
+    await tap(200, 130);
+    await expect.poll(typingField).toBe("Typing into the page");
+    await expect.poll(() => evaluate(page, "document.activeElement?.id")).toBe("f");
+    await page.keyboard.insertText("hellp");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("o wörld 🪁");
+    await expect.poll(() => evaluate(page, "f.value")).toBe("hello wörld 🪁");
+    // An Android keyboard composes each word, revising it before it commits.
+    for (const text of [" ki", " kit", " kite"]) {
+      await cdp.send("Input.imeSetComposition", {
+        text,
+        selectionStart: text.length,
+        selectionEnd: text.length,
+      });
+    }
+    await cdp.send("Input.insertText", { text: " kites" });
+    await expect.poll(() => evaluate(page, "f.value")).toBe("hello wörld 🪁 kites");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("Backspace,Enter");
+
+    await tap(150, 320);
+    await expect.poll(typingField).toBe("");
+  });
+
   test("a click lands where the content box says, through a scaled border", async ({
     viewer: page,
   }) => {
@@ -342,6 +433,44 @@ test.describe("viewer canvas shows the page live and forwards input", () => {
       )
       .toBe("500x300");
     await close(page, 450, 250, BLUE);
+    await page.locator("#screen").click({ position: { x: 350, y: 150 } });
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("hit");
+  });
+
+  test("a pixel ratio of 2 renders the page sharp and input still lands in CSS pixels", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;background:#3366cc"><div style="position:absolute;left:10px;top:10px;width:1px;height:20px;background:#000"></div>
+        <button style="position:absolute;left:300px;top:100px;width:100px;height:100px"
+        onclick="log.push('hit')">go</button>${LOG}`,
+    );
+    await close(page, 700, 500, BLUE);
+    // The canvas keeps its CSS box; only its bitmap gains pixels.
+    await page.evaluate(() => {
+      const c = document.getElementById("screen") as HTMLCanvasElement;
+      c.style.width = `${c.width}px`;
+      c.style.height = `${c.height}px`;
+    });
+    await api(page, (v) => v.setPixelRatio(2));
+    await expect.poll(() => evaluate(page, "devicePixelRatio")).toBe(2);
+    // Layout stays in CSS pixels while the bitmap doubles.
+    await expect.poll(() => evaluate(page, "innerWidth+'x'+innerHeight")).toBe("800x600");
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const c = document.getElementById("screen") as HTMLCanvasElement;
+          return `${c.width}x${c.height}`;
+        }),
+      )
+      .toBe("1600x1200");
+    await close(page, 1400, 1000, BLUE);
+    // The 1 CSS px rule is two device pixels wide, with crisp edges.
+    await close(page, 20, 40, [0, 0, 0]);
+    await close(page, 21, 40, [0, 0, 0]);
+    await close(page, 22, 40, BLUE);
+    await close(page, 19, 40, BLUE);
     await page.locator("#screen").click({ position: { x: 350, y: 150 } });
     await expect.poll(() => evaluate(page, "log.join()")).toBe("hit");
   });
