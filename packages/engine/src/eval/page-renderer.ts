@@ -468,6 +468,7 @@ export class PageRendererManager {
             ? { partialKey: opts.partialKey }
             : {}),
           ...(opts.images ? { images: opts.images } : {}),
+          ...(typeof opts.scale === "number" && opts.scale !== 1 ? { scale: opts.scale } : {}),
           scope: this.resourceScope(source),
           ...(opts.traced ? { traced: true } : {}),
           ...(traceParentId ? { tp: traceParentId } : {}),

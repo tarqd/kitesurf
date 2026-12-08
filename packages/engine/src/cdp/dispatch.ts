@@ -37,7 +37,7 @@ import { debuggerDomain } from "./debugger.ts";
 import { cssDomain } from "./css.ts";
 import { accessibilityDomain } from "./accessibility.ts";
 import { sessionOf } from "./page-session.ts";
-import { clampViewport } from "./viewport.ts";
+import { clampViewport, normalizeDeviceScaleFactor } from "./viewport.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
 import type { HostClock } from "../eval/host-clock.ts";
@@ -312,6 +312,7 @@ const emulationDomain = defineDomain("Emulation", {
   context: (ctx, req) => ({ ctx, target: emulationTarget(ctx, req.sessionId) }),
   methods: {
     "Emulation.setDeviceMetricsOverride": async ({ ctx, target }, req) => {
+      const deviceScaleFactor = normalizeDeviceScaleFactor(req.params?.deviceScaleFactor);
       if (!target) return {};
       const width = typeof req.params?.width === "number" ? req.params.width : NaN;
       const height = typeof req.params?.height === "number" ? req.params.height : NaN;
@@ -322,12 +323,12 @@ const emulationDomain = defineDomain("Emulation", {
       target.viewportWidth = vp.width;
       target.viewportHeight = vp.height;
       target.viewportMobile = req.params?.mobile === true;
-      const scale = req.params?.deviceScaleFactor;
-      target.deviceScaleFactor = typeof scale === "number" && scale > 0 ? scale : 1;
+      target.deviceScaleFactor = deviceScaleFactor;
       await sessionOf(ctx, target).callIfLive.setViewport({
         width: target.viewportWidth,
         height: target.viewportHeight,
         mobile: target.viewportMobile,
+        deviceScaleFactor: target.deviceScaleFactor,
       });
       return {};
     },

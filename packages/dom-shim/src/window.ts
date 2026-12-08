@@ -626,7 +626,8 @@ function buildWindow(document: DocumentImpl) {
       })();
     },
     get devicePixelRatio() {
-      return 1;
+      const ratio = Number(getInternalState().devicePixelRatio);
+      return ratio > 0 ? ratio : 1;
     },
     get screen() {
       const { w, h } = viewportDims();

@@ -42,26 +42,15 @@ impl ImageFormat {
     }
 }
 
-#[cfg(feature = "blitz")]
-pub(crate) fn paint_document_to_image(
-    document: &mut blitz_dom::BaseDocument,
-    width: u32,
-    height: u32,
-    format: ImageFormat,
-    quality: u8,
-) -> Result<Vec<u8>, String> {
-    paint_document_to_image_scrolled(document, width, height, format, quality, (0, 0), false)
-}
-
 /// Paint a viewport-sized slice of a resolved document.
-/// Scroll offsets are document-space CSS pixels; the painter translates the root
-/// by their negatives. Use `set_viewport_scroll` because `paint_scene_bounded`
-/// offsets move content the other way. Over-budget SVG layers are skipped, not errors.
+/// Size and scroll are CSS px; the image is `ceil(css * scale)` device px. Scroll goes through
+/// `set_viewport_scroll` because `paint_scene_bounded` offsets move content the other way.
+/// Over-budget SVG layers are skipped, not errors.
 #[cfg(feature = "blitz")]
 pub(crate) fn paint_document_to_image_scrolled(
     document: &mut blitz_dom::BaseDocument,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    scale: f64,
     format: ImageFormat,
     quality: u8,
     scroll: (u32, u32),
@@ -74,9 +63,13 @@ pub(crate) fn paint_document_to_image_scrolled(
     use peniko::kurbo::Rect;
     use peniko::Fill;
 
-    let scale: f64 = 1.0;
-    let render_w = width;
-    let render_h = height;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let render_w = ((width as f64 * scale).ceil() as u32).max(1);
+    let render_h = ((height as f64 * scale).ceil() as u32).max(1);
     let (scroll_x, scroll_y) = scroll;
 
     document.set_viewport_scroll(blitz_dom::Point {
@@ -119,13 +112,13 @@ pub(crate) fn paint_document_to_image_scrolled(
 #[wasm_bindgen]
 /// Compatibility export for callers that only need PNG output.
 pub fn ks_render_html_to_png(html: &str, base_url: &str, width: u32, height: u32) -> Vec<u8> {
-    ks_render_html_to_image(html, base_url, width, height, "png", 80)
+    ks_render_html_to_image(html, base_url, width, height, "png", 80, 1.0)
 }
 
 /// Render HTML to PNG, JPEG, or WebP; unknown formats and RGBA fall back to PNG.
-/// Quality is clamped to 1 to 100 and applies only to JPEG. HTTP resources are
-/// not fetched, so callers must inline their stylesheets and external images.
-/// An unusable base URL uses `https://kitesurf.local/`; failures return empty bytes.
+/// Quality is clamped to 1 to 100 and applies only to JPEG. HTTP resources are not fetched,
+/// so callers must inline their stylesheets and images. Size is in CSS px and the image is
+/// `ceil(css * scale)`. A bad base URL uses `https://kitesurf.local/`; failures return empty bytes.
 #[cfg(feature = "blitz")]
 #[wasm_bindgen]
 pub fn ks_render_html_to_image(
@@ -135,10 +128,11 @@ pub fn ks_render_html_to_image(
     height: u32,
     format: &str,
     quality: u32,
+    scale: f64,
 ) -> Vec<u8> {
     let fmt = ImageFormat::from_str(format);
     let q = quality.clamp(1, 100) as u8;
-    try_render(html, base_url, width, height, fmt, q).unwrap_or_default()
+    try_render(html, base_url, width, height, scale, fmt, q).unwrap_or_default()
 }
 
 #[cfg(feature = "blitz")]
@@ -147,14 +141,13 @@ fn try_render(
     base_url: &str,
     width: u32,
     height: u32,
+    scale: f64,
     format: ImageFormat,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     use blitz_dom::DocumentConfig;
     use blitz_traits::shell::{ColorScheme, Viewport};
     use std::sync::Arc;
-
-    let scale: f32 = 1.0;
 
     let resolved_base = match url::Url::parse(base_url) {
         Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
@@ -170,7 +163,7 @@ fn try_render(
         DocumentConfig {
             base_url: Some(resolved_base),
             net_provider: Some(net_provider),
-            viewport: Some(Viewport::new(width, height, scale, ColorScheme::Light)),
+            viewport: Some(Viewport::new(width, height, 1.0, ColorScheme::Light)),
             font_ctx: Some(get_or_init_font_context()),
             ..Default::default()
         },
@@ -186,7 +179,15 @@ fn try_render(
     document.as_mut().handle_messages();
     document.as_mut().resolve(0.0);
 
-    paint_document_to_image(document.as_mut(), width, height, format, quality)
+    paint_document_to_image_scrolled(
+        document.as_mut(),
+        (width, height),
+        scale,
+        format,
+        quality,
+        (0, 0),
+        false,
+    )
 }
 
 pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -727,6 +728,24 @@ fn composite_rgba_pixel_over_white(px: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "blitz")]
+    #[test]
+    fn render_html_to_image_sizes_output_by_scale() {
+        let png_size = |bytes: &[u8]| {
+            assert_eq!(&bytes[1..4], b"PNG");
+            let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+            (w, h)
+        };
+        let html = "<body style=\"margin:0\"><div style=\"width:50px;height:50px;background:red\"></div></body>";
+        let at = |scale| {
+            super::ks_render_html_to_image(html, "https://example.com/", 200, 100, "png", 90, scale)
+        };
+        assert_eq!(png_size(&at(1.0)), (200, 100));
+        assert_eq!(png_size(&at(1.5)), (300, 150));
+        assert_eq!(png_size(&at(1.001)), (201, 101));
+    }
+
     use super::{encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, JpegRowCache, RetainedJpegInput};
 
     #[test]
