@@ -8,8 +8,9 @@
 import { createExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { handleWebSocket } from "../src/cdp/connection.ts";
+import { createTransportSession, handleWebSocket } from "../src/cdp/connection.ts";
 import { getTracker } from "../src/cdp/network-events-registry.ts";
+import type { CdpTransport } from "../src/cdp/transport.ts";
 import type { DispatchCtx } from "../src/cdp/dispatch.ts";
 import { parseCdpRequest, type CdpRequest, type CdpResponse } from "../src/cdp/types.ts";
 import { isRecord } from "../src/guards.ts";
@@ -143,6 +144,26 @@ describe("handleWebSocket", () => {
       ),
     ).rejects.toThrow("host hook failed");
     expect(server.accepted).toBe(0);
+  });
+
+  it("closes an open transport with 1011 when session setup throws", () => {
+    const closes: Array<{ code: number; reason: string }> = [];
+    const transport: CdpTransport = {
+      send: () => {},
+      close: (code, reason) => closes.push({ code, reason }),
+      onMessage: () => {},
+      onClose: () => {},
+      onError: () => {},
+    };
+    const host: EngineHost = {
+      connectionOptions: () => {
+        throw new Error("host hook failed");
+      },
+    };
+    expect(() =>
+      createTransportSession(transport, {} as Env, createExecutionContext(), { host }),
+    ).toThrow("host hook failed");
+    expect(closes).toEqual([{ code: 1011, reason: "kitesurf: session setup failed" }]);
   });
 });
 

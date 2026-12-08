@@ -1,0 +1,23 @@
+{
+  // A template: no account, routes or secrets. Run `wrangler dev` here for a local check.
+  // Set the token with `wrangler secret put PROXY_TOKEN`; the Worker refuses every request
+  // until PROXY_TOKEN and ALLOW_ORIGIN are both set.
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "kitesurf-browser-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-11",
+  // Routes fetch through the public front door instead of straight to the origin's network. It
+  // is not an SSRF filter: private-address refusal is platform behaviour in production, and
+  // `wrangler dev` refuses nothing, so run the proxy locally only against trusted pages.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": {
+    // The origins of the pages that host the engine, comma-separated. No wildcard.
+    "ALLOW_ORIGIN": "https://browser.example.com",
+  },
+  // Optional: a rate limit per token and client IP. Uncomment to enable; the Worker skips the
+  // check when the binding is absent. `namespace_id` is any integer unique to your account.
+  // "ratelimits": [
+  //   { "name": "RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } },
+  // ],
+  "limits": { "cpu_ms": 30000 },
+}

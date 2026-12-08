@@ -2,9 +2,15 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// A BrowserSession owns one browser; a ClientConnection owns one CDP WebSocket that drives it.
+// A BrowserSession owns one browser; a ClientConnection owns one CDP transport that drives it.
 
 import { nanoid } from "nanoid";
+import {
+  webSocketTransport,
+  type CdpTransport,
+  type TransportError,
+  type TransportClose,
+} from "./transport.ts";
 import { dispatch, type DispatchCtx, type SessionContext } from "./dispatch.ts";
 import { traceSpan } from "../tracing.ts";
 import { endLocalTraceSession, localTraceEventWrap } from "../tracing-local.ts";
@@ -360,9 +366,9 @@ export class BrowserSession {
     this.#client?.deliver(event);
   }
 
-  /** Connects a CDP client on an accepted server-side socket. */
+  /** Connects a CDP client on an accepted server-side transport. */
   attachClient(
-    server: WebSocket,
+    server: CdpTransport,
     params: ConnectionParams,
     opts: ClientOptions = {},
   ): ClientConnection {
@@ -485,12 +491,12 @@ interface ClientHooks {
   onLeave: (end: SessionEndFields) => void;
 }
 
-/** One CDP WebSocket on a BrowserSession: sending, the idle deadline and the message loop. */
+/** One CDP transport on a BrowserSession: sending, the idle deadline and the message loop. */
 export class ClientConnection {
   readonly state: CdpClientState;
   readonly ctx: DispatchCtx;
   readonly #session: BrowserSession;
-  readonly #server: WebSocket;
+  readonly #server: CdpTransport;
   readonly #params: ConnectionParams;
   readonly #opts: ClientOptions;
   readonly #hooks: ClientHooks;
@@ -509,7 +515,7 @@ export class ClientConnection {
 
   constructor(
     session: BrowserSession,
-    server: WebSocket,
+    server: CdpTransport,
     params: ConnectionParams,
     opts: ClientOptions,
     hooks: ClientHooks,
@@ -657,25 +663,22 @@ export class ClientConnection {
       })();
     }
 
-    server.addEventListener("message", (event) => this.#onMessage(event));
-    server.addEventListener("close", (ev) => {
-      const c = ev as CloseEvent;
-      this.#leave({ endReason: "close", closeCode: c.code ?? 0, wasClean: c.wasClean ? 1 : 0 });
+    server.onMessage((data) => this.#onMessage(data));
+    server.onClose((c) => {
+      this.#leave({ endReason: "close", closeCode: c.code, wasClean: c.wasClean ? 1 : 0 });
       this.#logClose(c);
     });
-    server.addEventListener("error", (ev) => this.#onError(ev));
+    server.onError((e) => this.#onError(e));
   }
 
-  #onMessage(event: MessageEvent): void {
+  #onMessage(data: string | ArrayBuffer): void {
     // Preserve queue delay for request-boundary timing.
     const arrivedAt = this.#session.arrivalClock();
     const params = this.#params;
     this.#lastClientMessageAt = Date.now();
     void this.#session.rejoinLocalTrace(async () => {
       const parsed = parseCdpRequest(
-        typeof event.data === "string"
-          ? event.data
-          : new TextDecoder().decode(event.data as ArrayBuffer),
+        typeof data === "string" ? data : new TextDecoder().decode(data),
       );
       if (!parsed.ok) {
         this.deliver(parsed.error);
@@ -715,10 +718,7 @@ export class ClientConnection {
     });
   }
 
-  #onError(ev: Event): void {
-    const e = ev as ErrorEvent & {
-      error?: { name?: string; message?: string; stack?: string };
-    };
+  #onError(e: TransportError): void {
     const msg = e.error?.message ?? e.message ?? "";
     const postClose = this.#closing && msg.includes("Network connection lost");
     // workerd may never follow the error with a close event, so the client leaves now and the
@@ -748,7 +748,7 @@ export class ClientConnection {
     }
   }
 
-  #logClose(c: CloseEvent): void {
+  #logClose(c: TransportClose): void {
     const session = this.#session;
     const mem = session.memAtClose ?? engineMemoryBreakdown(session.browser);
     console.log(
@@ -809,7 +809,7 @@ export async function handleWebSocket(
   });
   ctx.waitUntil(wsLifetime);
 
-  session.attachClient(server, params, {
+  session.attachClient(webSocketTransport(server), params, {
     exemptIdleDeadline: opts?.exemptIdleDeadline,
     onCtx,
     onDispatch: opts?.onDispatch,
@@ -820,6 +820,51 @@ export async function handleWebSocket(
     webSocket: client,
     headers: { [SESSION_ID_HEADER]: session.id },
   });
+}
+
+/** What a host supplies to run a session over a transport it owns. */
+export interface TransportSessionOptions {
+  // Stands in for the upgrade URL: its path and query select the connection options.
+  url?: string;
+  headers?: HeadersInit;
+  exemptIdleDeadline?: boolean;
+  externalOutbound?: ExternalOutbound;
+  onCtx?: (dispatchCtx: DispatchCtx) => void;
+  onDispatch?: (dispatch: (req: CdpRequest) => Promise<CdpResponse>) => void;
+  host?: EngineHost;
+}
+
+/**
+ * Builds a session and its one client over an already open transport, with no HTTP upgrade. The
+ * session ends when the transport closes.
+ */
+export function createTransportSession(
+  transport: CdpTransport,
+  env: Env,
+  ctx: ExecutionContext,
+  opts: TransportSessionOptions = {},
+): { session: BrowserSession; client: ClientConnection } {
+  try {
+    const request = new Request(opts.url ?? "https://kitesurf.invalid/devtools/browser", {
+      headers: opts.headers,
+    });
+    const params = parseConnectionParams(request);
+    const session = new BrowserSession(request, env, ctx, params, {
+      host: opts.host,
+      externalOutbound: opts.externalOutbound,
+      egress: () => opts.host?.egress?.(env, ctx),
+    });
+    const client = session.attachClient(transport, params, {
+      exemptIdleDeadline: opts.exemptIdleDeadline,
+      onCtx: opts.onCtx,
+      onDispatch: opts.onDispatch,
+    });
+    return { session, client };
+  } catch (e) {
+    // The transport is already open and nothing else owns it, so close it or the client hangs.
+    transport.close(1011, "kitesurf: session setup failed");
+    throw e;
+  }
 }
 
 function pickHeaders(request: Request, names: readonly string[] = []): Record<string, string> {

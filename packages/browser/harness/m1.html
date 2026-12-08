@@ -1,0 +1,49 @@
+<!--
+Copyright (c) 2026 Chris Tarquini
+Licensed under the Apache 2.0 license found in the LICENSE file or at:
+https://opensource.org/licenses/Apache-2.0
+-->
+
+<!doctype html>
+<meta charset="utf-8" />
+<title>kitesurf engine m1</title>
+<p id="status">loading</p>
+<script type="module">
+  // Starts the engine bundle in a Web Worker and exposes a CDP client over a MessagePort.
+  const worker = new Worker("/dist/engine-m1.js", { type: "module" });
+  const channel = new MessageChannel();
+  const port = channel.port1;
+  const pending = new Map();
+  const events = [];
+  const workerErrors = [];
+  let nextId = 1;
+  worker.addEventListener("error", (e) => workerErrors.push(e.message));
+  port.onmessage = (ev) => {
+    if (typeof ev.data !== "string") return;
+    const msg = JSON.parse(ev.data);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      pending.get(msg.id)(msg);
+      pending.delete(msg.id);
+    } else events.push(msg);
+  };
+  window.cdp = {
+    events,
+    workerErrors,
+    send(method, params, sessionId) {
+      const id = nextId++;
+      return new Promise((resolve) => {
+        pending.set(id, resolve);
+        port.postMessage(JSON.stringify({ id, method, params, sessionId }));
+      });
+    },
+    close() {
+      port.postMessage({ ksClose: { code: 1000, reason: "probe done" } });
+    },
+  };
+  worker.addEventListener("message", function onReady(ev) {
+    if (ev.data?.type !== "ready") return;
+    worker.removeEventListener("message", onReady);
+    worker.postMessage({ type: "connect" }, [channel.port2]);
+    document.getElementById("status").textContent = "connected";
+  });
+</script>

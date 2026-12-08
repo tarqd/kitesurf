@@ -1,0 +1,14 @@
+{
+  "extends": "../../../engine/tsconfig.json",
+  "compilerOptions": {
+    "types": ["@types/node"],
+    "paths": { "browser-worker-loader": ["./loader-types.ts"] }
+  },
+  "include": [
+    "./**/*.ts",
+    "../entries/engine-*.ts",
+    "../../../engine/src/**/*.ts",
+    "../../../engine/worker-configuration.d.ts"
+  ],
+  "exclude": []
+}

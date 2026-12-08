@@ -216,12 +216,17 @@ export interface SessionOutboundHandle {
   cancelBodies(reason?: string): void;
 }
 
+// Chrome throws for a ReadableStream body unless `duplex` is "half". workers-types omits the
+// member and workerd ignores it, so the cast changes nothing on Workers.
+const HALF_DUPLEX = { duplex: "half" } as RequestInit;
+
 function sessionRequest(req: SessionOutboundRequest): Request {
   return new Request(req.url, {
     method: req.method,
     headers: req.headers,
     body: req.body,
     redirect: "manual",
+    ...HALF_DUPLEX,
   });
 }
 
@@ -912,6 +917,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
               : forwardRequest.body,
           redirect: "manual",
           signal: forwardRequest.signal,
+          ...HALF_DUPLEX,
         });
         if (action.url !== undefined && action.url !== target.href) {
           try {
@@ -1845,6 +1851,7 @@ export function buildForwardRequest({
     body: original.body,
     redirect: "manual",
     signal: original.signal,
+    ...HALF_DUPLEX,
   });
 }
 

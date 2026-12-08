@@ -32,6 +32,8 @@ const SOURCE_EXTENSIONS = new Set([
 const VENDORED_MEMPROF = "vendor/wasm-memprof/instrumentor/src/";
 const MEMPROF_MODIFIED = `${VENDORED_MEMPROF}lib.rs`;
 const TODOMVC_SNAPSHOT = "packages/core/tests_data/angular_snapshot.html";
+// First-party files may credit upstream or this fork's author; either holder satisfies the check.
+const FIRST_PARTY_HOLDERS = ["Cloudflare, Inc.", "Chris Tarquini"];
 const GENERATED_WEBIDL = new Set([
   "packages/dom-shim/src/css-typed-om.webidl.generated.ts",
   "packages/dom-shim/src/idl/model.generated.ts",
@@ -63,7 +65,7 @@ function licenseRequirements(file) {
     };
   }
   return {
-    copyright: ["Cloudflare, Inc."],
+    anyCopyright: FIRST_PARTY_HOLDERS,
     license: ["Apache 2.0"],
   };
 }
@@ -221,10 +223,10 @@ export function hasCopyrightLicenseHeader(file, text) {
   const block = initialCommentBlock(file, text);
   if (!block) return false;
   const requirements = licenseRequirements(file);
-  return (
-    requirements.copyright.every((holder) => block.includes(holder)) &&
-    requirements.license.every((license) => block.includes(license))
-  );
+  const holders = requirements.anyCopyright
+    ? requirements.anyCopyright.some((holder) => block.includes(holder))
+    : requirements.copyright.every((holder) => block.includes(holder));
+  return holders && requirements.license.every((license) => block.includes(license));
 }
 
 /** @param {string[]} files
