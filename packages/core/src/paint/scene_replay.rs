@@ -2198,6 +2198,8 @@ const MAX_RETAINED_PIXELS: usize = 2560 * 1440;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct RetainedFrame {
     key: String,
+    /// Device scale the pixels were rasterized at; patches apply only at this scale.
+    scale: f64,
     buf: Vec<u8>,
     w: u32,
     h: u32,
@@ -2274,6 +2276,7 @@ impl RetainedFrame {
         };
     }
 
+    /// Shift by whole device pixels; the caller multiplies CSS amounts by the frame's scale.
     fn shift(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         let (w, h) = (self.w as usize, self.h as usize);
         if dx == 0 && dy == 0 {
@@ -2622,15 +2625,12 @@ impl SceneRasterizer {
 
     /// Rasterize every following frame at `scale` device pixels per scene pixel, so a scene
     /// recorded in CSS pixels comes out sharp on a high-density display. Values outside
-    /// `(0, 8]` are ignored. Partial updates apply only at a scale of 1.
+    /// `(0, 8]` are ignored. A retained frame keeps the scale it was rasterized at and takes
+    /// partial updates only while the current scale equals it and is an integer.
     #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "setScale"))]
     pub fn set_scale(&self, scale: f64) {
         if scale.is_finite() && scale > 0.0 && scale <= 8.0 {
             self.store.borrow_mut().set_decode_scale(scale);
-            if self.scale_factor() != scale {
-                // A retained base at another scale cannot take patches at this one.
-                *self.retained.borrow_mut() = None;
-            }
             self.scale.set(scale);
         }
     }
@@ -2927,7 +2927,7 @@ impl SceneRasterizer {
             match retain_key {
                 Some(key)
                     if (w as usize) * (h as usize) <= MAX_RETAINED_PIXELS
-                        && self.scale_factor() == 1.0 =>
+                        && self.scale_factor().fract() == 0.0 =>
                 {
                     let mut slot = self.retained.borrow_mut();
                     let mut dirty = None;
@@ -2945,11 +2945,13 @@ impl SceneRasterizer {
                             }
                             f.w = w;
                             f.h = h;
+                            f.scale = self.scale_factor();
                             f.opaque = stats.opaque;
                             f
                         }
                         None => slot.insert(RetainedFrame {
                             key: String::new(),
+                            scale: self.scale_factor(),
                             buf: buffer,
                             w,
                             h,
@@ -2977,8 +2979,12 @@ impl SceneRasterizer {
                     Ok(bytes)
                 }
                 over_cap => {
-                    if over_cap.is_some() {
-                        if let Some(f) = self.retained.borrow_mut().as_mut() {
+                    // A frame that cannot be retained stales only its own key's base; another
+                    // key's frame (a screencast beside a one-off render) stays valid.
+                    if let Some(key) = over_cap {
+                        if let Some(f) =
+                            self.retained.borrow_mut().as_mut().filter(|f| f.key == key)
+                        {
                             f.key.clear();
                         }
                     }
@@ -3047,8 +3053,11 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "shiftRetained")
     )]
     pub fn shift_retained(&self, key: &str, dx: i32, dy: i32) -> bool {
-        self.with_retained(key, "shiftRetained", |frame| frame.shift(dx, dy))
-            .is_some()
+        self.with_retained(key, "shiftRetained", |frame| {
+            let scale = self.partial_scale(frame)?;
+            frame.shift(dx.saturating_mul(scale), dy.saturating_mul(scale))
+        })
+        .is_some()
     }
 
     /// Apply `scene` at viewport-space `(dst_x, dst_y)` without encoding.
@@ -3117,6 +3126,17 @@ impl SceneRasterizer {
         }
     }
 
+    /// The frame's integer scale when it equals the current one; partial updates need both.
+    fn partial_scale(&self, frame: &RetainedFrame) -> Result<i32, String> {
+        let scale = self.scale_factor();
+        if frame.scale != scale || scale.fract() != 0.0 {
+            return Err(
+                "partial updates need the retained frame's integer device scale".to_string(),
+            );
+        }
+        Ok(scale as i32)
+    }
+
     fn blit_patch(
         &self,
         frame: &mut RetainedFrame,
@@ -3124,16 +3144,17 @@ impl SceneRasterizer {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
-        if self.scale_factor() != 1.0 {
-            return Err("partial updates need a device scale of 1".to_string());
-        }
-        let (patch, pw, ph, stats) = replay_to_rgba_with(
+        let scale = self.partial_scale(frame)?;
+        let (patch, pw, ph, stats) = replay_to_rgba_scaled(
             scene,
             &self.store.borrow(),
             &mut self.renderer.borrow_mut(),
             Vec::new(),
+            f64::from(scale),
         )?;
         *self.last_stats.borrow_mut() = stats;
+        let dst_x = dst_x.saturating_mul(scale);
+        let dst_y = dst_y.saturating_mul(scale);
         blit_rgba(
             &mut frame.buf,
             (frame.w, frame.h),
@@ -4488,6 +4509,144 @@ mod tests {
         }
     }
 
+    fn worst_rgba_diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len(), "frame sizes differ");
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn scaled_fresh(scale: f64, scene: &[u8]) -> Vec<u8> {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(scale);
+        raster.rasterize(scene, "rgba", 80, false)
+    }
+
+    #[test]
+    fn scaled_retained_frame_takes_patches_and_scroll_shifts() {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(2.0);
+        let (w, h) = (W as i32, H as i32);
+        let first = raster.rasterize_and_retain(
+            &page_window(0, 0, W, H),
+            "rgba",
+            80,
+            false,
+            "k",
+            0xffff_ffff,
+        );
+        assert_eq!(u32_le(&first[0..4]), W * 2);
+        for (sx, sy) in [(0, 23), (4, 40)] {
+            let (ox, oy) = if sy == 23 { (0, 0) } else { (0, 23) };
+            let (dx, dy) = (sx - ox, sy - oy);
+            assert!(raster.shift_retained("k", -dx, -dy));
+            let top = if dy > 0 { h - dy } else { 0 };
+            let band = page_window(sx, sy + top, W, dy.unsigned_abs());
+            assert!(raster.blit_partial(&band, 0, top, "k"));
+            if dx != 0 {
+                let left = if dx > 0 { w - dx } else { 0 };
+                let band = page_window(sx + left, sy, dx.unsigned_abs(), H);
+                assert!(raster.blit_partial(&band, left, 0, "k"));
+            }
+            let out = raster.encode_retained("rgba", 80, "k");
+            let fresh = scaled_fresh(2.0, &page_window(sx, sy, W, H));
+            assert!(
+                worst_rgba_diff(&out, &fresh) <= CLIP_ROUNDING,
+                "scroll ({sx},{sy}) at 2x differs"
+            );
+        }
+        // A patch through rasterize_partial lands at device coordinates.
+        let patch = solid_scene(20, 10, Color::from_rgba8(255, 0, 0, 255));
+        let out = raster.rasterize_partial(&patch, 30, 40, "rgba", 80, "k");
+        let px = |x: u32, y: u32| {
+            let off = 8 + ((y * W * 2 + x) * 4) as usize;
+            (out[off], out[off + 1], out[off + 2])
+        };
+        assert_eq!(px(61, 81), (255, 0, 0), "inside the 2x patch");
+        assert_ne!(px(59, 81), (255, 0, 0), "left of the patch");
+        assert_ne!(px(101, 81), (255, 0, 0), "right of the patch");
+        assert_ne!(px(61, 101), (255, 0, 0), "below the patch");
+    }
+
+    #[test]
+    fn a_render_at_another_scale_keeps_the_retained_frame() {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(2.0);
+        let scene = page_window(0, 0, W, H);
+        raster.rasterize_and_retain(&scene, "rgba", 80, false, "k", 0xffff_ffff);
+        let patch = solid_scene(8, 8, Color::from_rgba8(255, 0, 0, 255));
+        for scale in [1.0, 1.5] {
+            raster.set_scale(scale);
+            assert!(!raster.rasterize(&scene, "rgba", 80, false).is_empty());
+            assert_eq!(raster.retained_frame_key(), "k");
+            // A keyed render that cannot retain leaves another key's frame alone.
+            if scale.fract() != 0.0 {
+                raster.rasterize_and_retain(&scene, "rgba", 80, false, "other", 0xffff_ffff);
+                assert_eq!(raster.retained_frame_key(), "k");
+            }
+            assert!(
+                !raster.blit_partial(&patch, 0, 0, "k"),
+                "scale {scale}: a patch must not apply to a frame of another scale"
+            );
+            // The refused patch clears the key, so retain again for the next round.
+            raster.set_scale(2.0);
+            raster.rasterize_and_retain(&scene, "rgba", 80, false, "k", 0xffff_ffff);
+        }
+        raster.set_scale(2.0);
+        let patch = solid_scene(8, 8, Color::from_rgba8(255, 0, 0, 255));
+        assert!(
+            raster.blit_partial(&patch, 0, 0, "k"),
+            "scale 2 patches again"
+        );
+    }
+
+    #[test]
+    fn a_scale_one_render_between_patches_keeps_scale_two_pixels_usable() {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(2.0);
+        raster.rasterize_and_retain(
+            &page_window(0, 0, W, H),
+            "rgba",
+            80,
+            false,
+            "k",
+            0xffff_ffff,
+        );
+        raster.set_scale(1.0);
+        assert!(!raster
+            .rasterize(&page_window(5, 5, W, H), "rgba", 80, false)
+            .is_empty());
+        raster.set_scale(2.0);
+        let (dy, sy) = (23, 23);
+        assert!(raster.shift_retained("k", 0, -dy));
+        let band = page_window(0, sy + H as i32 - dy, W, dy as u32);
+        assert!(raster.blit_partial(&band, 0, H as i32 - dy, "k"));
+        let out = raster.encode_retained("rgba", 80, "k");
+        let fresh = scaled_fresh(2.0, &page_window(0, sy, W, H));
+        assert!(worst_rgba_diff(&out, &fresh) <= CLIP_ROUNDING);
+    }
+
+    #[test]
+    fn a_fractional_scale_refuses_partials() {
+        let raster = SceneRasterizer::new();
+        raster.set_scale(1.5);
+        let scene = page_window(0, 0, W, H);
+        let full = raster.rasterize_and_retain(&scene, "rgba", 80, false, "k", 0xffff_ffff);
+        assert!(!full.is_empty());
+        assert_eq!(
+            raster.retained_frame_key(),
+            "",
+            "fractional frames are not retained"
+        );
+        let patch = solid_scene(8, 8, Color::from_rgba8(255, 0, 0, 255));
+        assert!(raster
+            .rasterize_partial(&patch, 0, 0, "rgba", 80, "k")
+            .is_empty());
+        assert!(!raster.shift_retained("k", 0, -3));
+    }
+
     #[test]
     fn rasterize_partial_requires_matching_retained_key() {
         let raster = SceneRasterizer::new();
@@ -4572,7 +4731,7 @@ mod tests {
 
     /// Retained-frame partials are device-pixel work, so they stay at a scale of 1.
     #[test]
-    fn partial_updates_refuse_a_scaled_rasterizer() {
+    fn partial_updates_refuse_a_frame_retained_at_another_scale() {
         let raster = SceneRasterizer::new();
         let base = solid_scene(W, H, Color::from_rgba8(0, 0, 255, 255));
         let _ = raster.rasterize_and_retain(&base, "rgba", 80, false, "k", 0xffff_ffff);

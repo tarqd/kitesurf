@@ -12,10 +12,15 @@ const MARKUP =
   '<body style="margin:0;background:#fff"><div id="box" style="position:absolute;left:10px;' +
   'top:5px;width:20px;height:10px;background:rgb(255,0,0)"></div></body>';
 
-function setDeviceMetrics(cdpSession: CDPSession, deviceScaleFactor: number) {
+function setDeviceMetrics(
+  cdpSession: CDPSession,
+  deviceScaleFactor: number,
+  width = 200,
+  height = 100,
+) {
   return cdpSession.send("Emulation.setDeviceMetricsOverride", {
-    width: 200,
-    height: 100,
+    width,
+    height,
     deviceScaleFactor,
     mobile: false,
   });
@@ -122,6 +127,87 @@ test("screencast frames are device-sized and idle polls stay quiet", async ({
   const settled = frames.length;
   await new Promise((resolve) => setTimeout(resolve, 600));
   expect(frames.length).toBe(settled);
+
+  await cdpSession.send("Page.stopScreencast");
+}, 120_000);
+
+test("idle polls stay quiet when the 2x frame is too large to retain", async ({
+  page,
+  cdpSession,
+}) => {
+  // 1440x900 at 2x is over the retained-frame pixel cap, so only the scene comparison can
+  // answer an idle poll.
+  await page.setViewport({ width: 1440, height: 900 });
+  await setContent(page, MARKUP);
+  await setDeviceMetrics(cdpSession, 2, 1440, 900);
+
+  let count = 0;
+  cdpSession.on("Page.screencastFrame", (ev: { sessionId: number }) => {
+    count++;
+    cdpSession.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {});
+  });
+  await cdpSession.send("Page.startScreencast", { format: "jpeg", maxWidth: 1440, maxHeight: 900 });
+  await expect.poll(() => count, { timeout: 30_000 }).toBeGreaterThan(0);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  const settled = count;
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  expect(count).toBe(settled);
+
+  await cdpSession.send("Page.stopScreencast");
+}, 120_000);
+
+test("a dsf-2 screencast that scrolls and mutates matches a fresh screenshot", async ({
+  page,
+  cdpSession,
+}) => {
+  await page.setViewport({ width: 200, height: 100 });
+  const rows = Array.from(
+    { length: 40 },
+    (_, i) =>
+      `<div style="height:20px;background:rgb(${(i * 37) % 256},${(i * 91) % 256},${(i * 53) % 256})"></div>`,
+  ).join("");
+  await setContent(
+    page,
+    `<body style="margin:0">${rows}<div id="m" style="position:fixed;left:10px;top:10px;` +
+      `width:30px;height:20px;background:rgb(255,0,0)"></div></body>`,
+  );
+  await setDeviceMetrics(cdpSession, 2);
+
+  const frames: string[] = [];
+  cdpSession.on("Page.screencastFrame", (ev: { data: string; sessionId: number }) => {
+    frames.push(ev.data);
+    cdpSession.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {});
+  });
+  await cdpSession.send("Page.startScreencast", { format: "png", maxWidth: 200, maxHeight: 100 });
+  await expect.poll(() => frames.length, { timeout: 10_000 }).toBeGreaterThan(0);
+
+  await page.evaluate(() => window.scrollTo(0, 40));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await page.evaluate(() => {
+    document.getElementById("m")!.style.background = "rgb(0,0,255)";
+  });
+  await page.evaluate(() => window.scrollTo(0, 63));
+  const blueAt = async (data: string) => {
+    const png = await decodePng(Buffer.from(data, "base64"));
+    const o = (30 * png.width + 40) * 4;
+    return png.data[o + 2] === 255 && png.data[o] === 0;
+  };
+  await expect.poll(async () => blueAt(frames[frames.length - 1]!), { timeout: 10_000 }).toBe(true);
+  // Let any trailing frame land before comparing.
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const last = await decodePng(Buffer.from(frames[frames.length - 1]!, "base64"));
+
+  const shot = (await cdpSession.send("Page.captureScreenshot", { format: "png" })) as {
+    data: string;
+  };
+  const fresh = await decodePng(Buffer.from(shot.data, "base64"));
+  expect([last.width, last.height]).toEqual([400, 200]);
+  expect([fresh.width, fresh.height]).toEqual([400, 200]);
+  let worst = 0;
+  for (let i = 0; i < fresh.data.length; i++) {
+    worst = Math.max(worst, Math.abs(fresh.data[i]! - last.data[i]!));
+  }
+  expect(worst).toBeLessThanOrEqual(1);
 
   await cdpSession.send("Page.stopScreencast");
 }, 120_000);
