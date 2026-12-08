@@ -11,6 +11,7 @@ interface ViewerApi {
   load(input: string): Promise<void>;
   evaluate(expression: string): Promise<unknown>;
   resize(width: number, height: number): Promise<void>;
+  setPixelRatio(ratio: number): Promise<void>;
   page(method: string, params?: object): Promise<Record<string, any>>;
   client: { send(method: string, params?: object): Promise<Record<string, any>> };
 }
@@ -432,6 +433,44 @@ test.describe("viewer canvas shows the page live and forwards input", () => {
       )
       .toBe("500x300");
     await close(page, 450, 250, BLUE);
+    await page.locator("#screen").click({ position: { x: 350, y: 150 } });
+    await expect.poll(() => evaluate(page, "log.join()")).toBe("hit");
+  });
+
+  test("a pixel ratio of 2 renders the page sharp and input still lands in CSS pixels", async ({
+    viewer: page,
+  }) => {
+    await load(
+      page,
+      `<body style="margin:0;background:#3366cc"><div style="position:absolute;left:10px;top:10px;width:1px;height:20px;background:#000"></div>
+        <button style="position:absolute;left:300px;top:100px;width:100px;height:100px"
+        onclick="log.push('hit')">go</button>${LOG}`,
+    );
+    await close(page, 700, 500, BLUE);
+    // The canvas keeps its CSS box; only its bitmap gains pixels.
+    await page.evaluate(() => {
+      const c = document.getElementById("screen") as HTMLCanvasElement;
+      c.style.width = `${c.width}px`;
+      c.style.height = `${c.height}px`;
+    });
+    await api(page, (v) => v.setPixelRatio(2));
+    await expect.poll(() => evaluate(page, "devicePixelRatio")).toBe(2);
+    // Layout stays in CSS pixels while the bitmap doubles.
+    await expect.poll(() => evaluate(page, "innerWidth+'x'+innerHeight")).toBe("800x600");
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const c = document.getElementById("screen") as HTMLCanvasElement;
+          return `${c.width}x${c.height}`;
+        }),
+      )
+      .toBe("1600x1200");
+    await close(page, 1400, 1000, BLUE);
+    // The 1 CSS px rule is two device pixels wide, with crisp edges.
+    await close(page, 20, 40, [0, 0, 0]);
+    await close(page, 21, 40, [0, 0, 0]);
+    await close(page, 22, 40, BLUE);
+    await close(page, 19, 40, BLUE);
     await page.locator("#screen").click({ position: { x: 350, y: 150 } });
     await expect.poll(() => evaluate(page, "log.join()")).toBe("hit");
   });

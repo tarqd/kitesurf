@@ -20,6 +20,21 @@ export interface ViewerOptions {
   canvas: HTMLCanvasElement;
   client: CdpClient;
   format?: "jpeg" | "png";
+  /**
+   * Device pixels per CSS pixel. Above 1 the canvas holds device pixels, so a host sizes its
+   * `width` and `height` attributes to the CSS viewport times this, and the page renders at
+   * this device pixel ratio. Defaults to 1.
+   */
+  pixelRatio?: number;
+}
+
+/** The largest ratio a viewer asks the engine for; larger ones cost memory for no visible gain. */
+export const MAX_PIXEL_RATIO = 4;
+
+function clampPixelRatio(ratio: number | undefined): number {
+  return typeof ratio === "number" && Number.isFinite(ratio) && ratio >= 1
+    ? Math.min(ratio, MAX_PIXEL_RATIO)
+    : 1;
 }
 
 export interface ViewerStats {
@@ -94,6 +109,7 @@ export class Viewer {
   #queue: Queued[] = [];
   #draining = false;
   readonly #format: "jpeg" | "png";
+  #pixelRatio: number;
   // The page geometry of the latest frame, which input maps onto.
   #view: FrameView;
   // The canvas size this viewer last chose, so only an outside change restarts the screencast.
@@ -127,6 +143,7 @@ export class Viewer {
     this.canvas = opts.canvas;
     this.client = opts.client;
     this.#format = opts.format ?? "jpeg";
+    this.#pixelRatio = clampPixelRatio(opts.pixelRatio);
     this.#view = this.#canvasView();
   }
 
@@ -329,11 +346,36 @@ export class Viewer {
     }
   }
 
-  /** Sets the viewport (the canvas size in CSS pixels) and restarts the screencast at it. */
+  /** Sets the viewport in CSS pixels and restarts the screencast at it. */
   async resize(width: number, height: number): Promise<void> {
-    this.canvas.width = width;
-    this.canvas.height = height;
+    this.canvas.width = Math.round(width * this.#pixelRatio);
+    this.canvas.height = Math.round(height * this.#pixelRatio);
     await this.#applySize();
+  }
+
+  /** The device pixels per CSS pixel the page renders at. */
+  get pixelRatio(): number {
+    return this.#pixelRatio;
+  }
+
+  /**
+   * Renders at another pixel ratio, as when the window moves to a screen of a different density.
+   * The viewport keeps its CSS size; the canvas and the screencast follow.
+   */
+  async setPixelRatio(ratio: number): Promise<void> {
+    const next = clampPixelRatio(ratio);
+    if (next === this.#pixelRatio) return;
+    const { width, height } = this.#cssSize();
+    this.#pixelRatio = next;
+    await this.resize(width, height);
+  }
+
+  /** The viewport in CSS pixels: what the page lays out in, whatever the canvas resolution. */
+  #cssSize(): { width: number; height: number } {
+    return {
+      width: Math.max(1, Math.round(this.canvas.width / this.#pixelRatio)),
+      height: Math.max(1, Math.round(this.canvas.height / this.#pixelRatio)),
+    };
   }
 
   #close(reason: string): void {
@@ -344,7 +386,8 @@ export class Viewer {
   }
 
   #canvasView(): FrameView {
-    return { width: this.canvas.width, height: this.canvas.height, offsetTop: 0, scale: 1 };
+    const { width, height } = this.#cssSize();
+    return { width, height, offsetTop: 0, scale: 1 };
   }
 
   // A script or the page changing the canvas size is a viewport change: tell the engine.
@@ -358,13 +401,13 @@ export class Viewer {
   }
 
   async #applySize(): Promise<void> {
-    const { width, height } = this.canvas;
-    this.#sized = { width, height };
+    this.#sized = { width: this.canvas.width, height: this.canvas.height };
     this.#view = this.#canvasView();
+    const { width, height } = this.#view;
     await this.page("Emulation.setDeviceMetricsOverride", {
       width,
       height,
-      deviceScaleFactor: 1,
+      deviceScaleFactor: this.#pixelRatio,
       mobile: false,
     });
     await this.page("Page.stopScreencast").catch(() => undefined);
@@ -383,12 +426,15 @@ export class Viewer {
       const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/" + this.#format }));
       try {
         // The frame says what viewport it shows; follow it, so input maps to what is drawn.
-        const width = meta?.deviceWidth || this.canvas.width;
-        const height = meta?.deviceHeight || this.canvas.height;
-        if (width !== this.canvas.width || height !== this.canvas.height) {
-          this.#sized = { width, height };
-          this.canvas.width = width;
-          this.canvas.height = height;
+        const css = this.#cssSize();
+        const width = meta?.deviceWidth || css.width;
+        const height = meta?.deviceHeight || css.height;
+        const pixelWidth = Math.round(width * this.#pixelRatio);
+        const pixelHeight = Math.round(height * this.#pixelRatio);
+        if (pixelWidth !== this.canvas.width || pixelHeight !== this.canvas.height) {
+          this.#sized = { width: pixelWidth, height: pixelHeight };
+          this.canvas.width = pixelWidth;
+          this.canvas.height = pixelHeight;
         }
         this.#view = {
           width,
@@ -396,7 +442,7 @@ export class Viewer {
           offsetTop: meta?.offsetTop ?? 0,
           scale: meta?.pageScaleFactor || 1,
         };
-        this.canvas.getContext("2d")!.drawImage(bitmap, 0, 0, width, height);
+        this.canvas.getContext("2d")!.drawImage(bitmap, 0, 0, pixelWidth, pixelHeight);
       } finally {
         bitmap.close();
       }

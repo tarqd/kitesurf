@@ -10,7 +10,7 @@ import { ABOUT_HTML, ABOUT_URL } from "../demo/about-page.ts";
 import { faviconFor } from "../demo/favicons.ts";
 import { CdpClient } from "../viewer/cdp-client.ts";
 import { startEngineWorker, type EngineConnection } from "../viewer/engine-worker.ts";
-import { Viewer } from "../viewer/viewer.ts";
+import { MAX_PIXEL_RATIO, Viewer } from "../viewer/viewer.ts";
 
 declare global {
   interface Window {
@@ -137,10 +137,15 @@ const refreshTabIcon = async function (v: Viewer, url: string): Promise<void> {
   if (src && iconFor === page.origin) setIcon(tabIcon, src, "", "");
 };
 
-// Fits the viewport to the stage; the viewer restarts its screencast when the size changes.
+// The page renders at the screen's density, so text and borders are sharp on a HiDPI display.
+const screenRatio = (): number => Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+
+// Fits the viewport to the stage; the viewer restarts its screencast when the size changes. The
+// canvas holds device pixels, so its attributes are the stage's CSS size times the ratio.
 const fitCanvas = (): void => {
-  const width = Math.max(320, Math.floor(stage.clientWidth));
-  const height = Math.max(240, Math.floor(stage.clientHeight));
+  const ratio = viewer?.pixelRatio ?? screenRatio();
+  const width = Math.round(Math.max(320, Math.floor(stage.clientWidth)) * ratio);
+  const height = Math.round(Math.max(240, Math.floor(stage.clientHeight)) * ratio);
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
 };
@@ -217,7 +222,7 @@ const ensureViewer = function (): Promise<Viewer> {
     engine = conn;
     const client = new CdpClient(conn.port);
     conn.onClose = () => client.fail("engine worker closed");
-    const v = new Viewer({ canvas, client, format: "jpeg" });
+    const v = new Viewer({ canvas, client, format: "jpeg", pixelRatio: screenRatio() });
     v.onclose = (reason) => {
       pageLoading = false;
       setBusy();
@@ -347,6 +352,20 @@ for (const el of document.querySelectorAll<HTMLButtonElement>(".bookmarks button
 }
 
 html.value = SAMPLE_HTML;
+// Zooming the page or moving the window to another screen changes the density; each change
+// arms a query for the next one, since a resolution query only fires for its own value.
+const followScreenRatio = (): void => {
+  const query = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+  query.addEventListener(
+    "change",
+    () => {
+      if (viewer) void viewer.setPixelRatio(screenRatio());
+      followScreenRatio();
+    },
+    { once: true },
+  );
+};
+followScreenRatio();
 new ResizeObserver(() => {
   if (viewer) fitCanvas();
 }).observe(stage);
