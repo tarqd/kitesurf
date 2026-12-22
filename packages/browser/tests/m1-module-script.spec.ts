@@ -2,9 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// PageScript imports a baked module script through `new AsyncFunction("spec", "return await
-// import(spec);")`, whose native import() cannot see the loader's module map. The shim answers
-// that idiom once, so inline module scripts run and page JS still sees the native constructor.
+// PageScript imports a baked module script with import(), which the loader rewrites to resolve in
+// its module map. Inline module scripts run, and page JS sees the native AsyncFunction constructor.
 
 import { expect, test, type Page } from "@playwright/test";
 

@@ -51,8 +51,9 @@ const scenarios = {
 const STARTUP_INPUT = `
   export const hasHtml = false, htmlLength = 0, url = "about:blank", cookies = "";
   export const scriptDescriptors = [], userAgent = "ks-test", referrer = "", referrerPolicy = "";
-  export const hasClassicRegular = false, hasClassicAsync = false, moduleScriptCount = 0;
-  export const moduleScriptUrls = [], jsonModuleUrls = [], cdpDebug = false, lagWatchdog = false;
+  export const hasPreNav = false, hasClassicRegular = false, hasClassicAsync = false, moduleScriptCount = 0;
+  export const moduleScriptUrls = [], moduleLoadErrors = {}, inlinedFonts = {};
+  export const jsonModuleUrls = [], cdpDebug = false, lagWatchdog = false;
   export const pixelFree = true, fontDefer = false, fontProfile = "", resourceDrainQuietTurns = 0;
   export const csp = null, metaCsp = null, insertedBaked = [];
 `;
