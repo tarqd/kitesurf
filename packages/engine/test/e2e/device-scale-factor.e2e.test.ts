@@ -46,6 +46,21 @@ test("screenshots render at the emulated device pixel ratio", async ({ page, cdp
   expect(at(25, 9)).toEqual([255, 255, 255]);
 }, 120_000);
 
+test("a navigated page's scripts see the emulated ratio", async ({ page, cdpSession }) => {
+  await cdpSession.send("Emulation.setDeviceMetricsOverride", {
+    width: 400,
+    height: 300,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+  const body = "<script>window.parsedRatio = devicePixelRatio</script>";
+  await page.goto(
+    "http://127.0.0.1:8787/__fixtures/policy-doc.html?body=" + encodeURIComponent(body),
+  );
+  const ratios = await page.evaluate("[window.parsedRatio, window.devicePixelRatio]");
+  expect(ratios).toEqual([2, 2]);
+});
+
 test("window.devicePixelRatio follows the emulated ratio", async ({ page, cdpSession }) => {
   await page.setViewport({ width: 200, height: 100 });
   await setContent(page, MARKUP);
