@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { createHash } from "node:crypto";
 import { expect, test } from "./harness";
 import { waitForTitle } from "./waits";
 
@@ -66,3 +67,28 @@ for (const src of BOA_STACK_SRCS) {
     expect(out.dep).toBe("beside the script");
   });
 }
+
+test("integrity on an inserted data: script is checked against its body", async ({ page }) => {
+  const good = "window.INS_GOOD=1";
+  const integrity = `sha256-${createHash("sha256").update(good).digest("base64")}`;
+  const events = await page.evaluate(
+    (bodies: string[], digest: string) =>
+      Promise.all(
+        bodies.map(
+          (body) =>
+            new Promise<string>((resolve) => {
+              const script = document.createElement("script");
+              script.src = `data:text/javascript,${body}`;
+              script.integrity = digest;
+              script.onload = () => resolve("load");
+              script.onerror = () => resolve("error");
+              document.head.append(script);
+            }),
+        ),
+      ),
+    [good, "window.INS_BAD=1"],
+    integrity,
+  );
+  expect(events).toEqual(["load", "error"]);
+  expect(await page.evaluate("[window.INS_GOOD, window.INS_BAD]")).toEqual([1, null]);
+});

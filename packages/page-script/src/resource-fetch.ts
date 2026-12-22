@@ -761,7 +761,11 @@ export async function fetchInsertedScript(
       bytes,
       contentType: response.headers.get("content-type"),
       nosniff: response.headers.get(KITESURF_NOSNIFF_HEADER),
-      opaque: responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER)),
+      // The page builds a data: response itself, without the engine's verdict header; it is
+      // CORS-same-origin, so an integrity attribute can check it.
+      opaque:
+        !url.startsWith("data:") &&
+        responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER)),
       finalUrl: response.url || url,
     };
   } catch {
