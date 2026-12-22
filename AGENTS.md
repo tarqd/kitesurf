@@ -49,9 +49,9 @@ A pnpm monorepo. One line per package; read the code for details.
 - `packages/engine-server/`: serves the built `:dist` on Miniflare without `wrangler dev`, for the
   WPT, Playwright and Puppeteer runners (`scripts/wpt-engine.mjs serve`).
 - `docker/`: the Docker image (`Dockerfile`, built from the repository root), which runs the
-  engine on workerd alone behind `front.js` with the config from `scripts/workerd-config.mjs`,
-  and the Jaeger compose file for `pnpm dev:tracing`. `.github/workflows/docker.yml` publishes
-  the image on tags.
+  engine on workerd alone, behind workerd's assets service, with the config from
+  `scripts/workerd-config.mjs`, and the Jaeger compose file for `pnpm dev:tracing`.
+  `.github/workflows/docker.yml` publishes the image on tags.
 - `packages/engine/test/fixtures-worker/`: the fixtures Worker that serves `/__fixtures/*` in dev
   and tests only.
 - `scripts/`: development and CI tooling, including the WPT runners, the lint rules and the
@@ -91,7 +91,7 @@ Engine-wide invariants. The owning code carries the detail; keep these in sync w
   viewport heights from the viewport drops its shaped text and keeps a 48-byte break summary that
   layout replays, so paint, geometry and print are unchanged. Print and PDF pin their extent
   (`inline_keep_extent`) so their text stays shaped, and `BaseDocument::set_inline_layout_eviction`
-  turns it off (Rust only, no wasm export). The work is vendor patch `blitz-dom/0078`; the
+  turns it off (Rust only, no wasm export). The work is vendor patch `blitz-dom/0077`; the
   differential tests are `packages/core/src/layout/tests/inline_eviction.rs`.
 - Partial frames are composited in the renderer isolate (`SceneRasterizer`), so CDP clients
   never see one. The terminal scene stream is the exception; see `packages/engine/src/rbi.ts`.
@@ -166,6 +166,11 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
   uploads `:dist` and the assets unbundled (`scripts/engine-deploy.mjs`) to wrangler's account.
   `pnpm run deploy:preview` does the same with `wrangler versions upload`, which moves no traffic.
   `packages/engine/wrangler.jsonc` stays a template with no account or routes. Agents never deploy.
+- **Performance:** prefer [hotpath on workerd](docs/PROFILING.md). Before optimizing the engine,
+  adapt the fixture or CDP calls if needed and run `pnpm run profile:core` to get a baseline.
+  Follow the [experiment protocol](docs/PROFILING.md#experiment-protocol): judge a change against
+  its parent, measure cumulative gains against main, and repeat the client workload before
+  claiming an engine improvement. Native microbenchmarks only isolate costs.
 - **Tracing:** send a `traceparent` header (or a bare trace id in it) with `pnpm dev:tracing` running.
 - **WPT:** `test:wpt` starts, health-checks and stops its own engines every `--batch-size` tests.
   It refuses to start if a port in its range is taken. `-j N` runs N engines and uses ports
@@ -228,7 +233,8 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
 
 - Running iframe JS in the parent isolate. Iframes render, and script-free same-origin
   `contentDocument` supports a partial mutation subset.
-- Service and shared workers. Dedicated workers work, except module workers and `importScripts`.
+- Service and shared workers. Dedicated workers work, except module workers and `importScripts`
+  with a computed URL, because only string-literal URLs are prefetched.
 - A live SVG DOM. Inline `<svg>` is painted from a usvg snapshot that DOM mutations refresh;
   SVG-specific interfaces are `Element` aliases.
 - Synchronous XHR. workerd has no way to block the JS thread on network I/O.

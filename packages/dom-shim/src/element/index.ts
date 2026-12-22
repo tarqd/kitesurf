@@ -36,7 +36,6 @@ import { isLabelable, labelsForControl } from "./forms/labelable.js";
 import "./forms/submission.js";
 import { notifyImageResults, notifyStylesheetResults } from "./load-events.js";
 import { Element, parseFragmentInContext } from "./element.js";
-import "./aria.js";
 import "./dialog.js";
 import { HTMLElement, defineHTMLClass, InternalElementCtorToken } from "./html-element.js";
 import { HTMLInputElement } from "./forms/input.js";
@@ -95,7 +94,6 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
-import "./svg.js";
 import { HTMLMediaElement, HTMLAudioElement, HTMLVideoElement } from "./media.js";
 import { HTMLImageElement } from "./image.js";
 import {
@@ -105,11 +103,14 @@ import {
   HTMLTableCellElement,
 } from "./table.js";
 import { HTMLCanvasElement } from "./canvas.js";
-import { applyDeclarativeShadowRoots, HTMLSlotElement } from "./shadow.js";
+import {
+  applyDeclarativeShadowRoots,
+  getHTMLOf,
+  HTMLSlotElement,
+  setHTMLUnsafeOn,
+} from "./shadow.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
-
-installIdlHandlersOn(Element.prototype);
 
 export const HTML_ELEMENT_INTERFACES = {
   HTMLInputElement,
@@ -248,5 +249,7 @@ export {
   notifyImageResults,
   notifyStylesheetResults,
   applyDeclarativeShadowRoots,
+  getHTMLOf,
+  setHTMLUnsafeOn,
   parseFragmentInContext,
 };

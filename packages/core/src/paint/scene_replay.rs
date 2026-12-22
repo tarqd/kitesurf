@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use anyrender::{
-    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, ImageRenderer as _, MaskMode,
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, ImageRenderer as _, MaskMode,
     NonUniformRoundedRect, NonUniformRoundedRectRadii, PaintScene,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -39,10 +39,11 @@ use crate::paint::scene_record::{
     RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-use crate::paint::scene_record::fx_hash_u64;
+use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::screenshot::{
-    encode_jpeg, encode_jpeg_retained, encode_png, encode_webp, ImageFormat, JpegRowCache,
+    encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, encode_png, encode_webp, ImageFormat,
+    JpegRowCache,
 };
 
 pub(crate) const RESOURCE_COUNT_BYTES: usize = 4;
@@ -52,6 +53,24 @@ const FONT_DATA_REF_HEADER_BYTES: usize = 5;
 pub(crate) const MISSING_RESOURCE_ENTRY_BYTES: usize = 9;
 pub(crate) const PDF_ENVELOPE_U32_BYTES: usize = 4;
 const MAX_BROKEN_RESOURCE_KEYS: usize = 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_CACHED_PATTERNS: usize = 64;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_CACHED_PATTERN_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_PATTERN_RASTER_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_PATTERN_FALLBACK_TILES: usize = 64;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PatternCacheKey {
+    tile_bits: [u32; 4],
+    ops_hash: u64,
+    ops_len: usize,
+    resource_generation: u64,
+    resource_fingerprint: u64,
+    pattern_depth: u8,
+}
 
 #[derive(Default)]
 pub(crate) struct ResourceStore {
@@ -62,12 +81,29 @@ pub(crate) struct ResourceStore {
     image_order: Vec<u64>,
     font_bytes_total: usize,
     image_bytes_total: usize,
+    #[cfg_attr(
+        not(any(feature = "scene-rasterizer-wasm", feature = "native-host", test)),
+        allow(
+            dead_code,
+            reason = "only the cached renderer keys its pattern cache on it"
+        )
+    )]
+    resource_generation: u64,
+    // Trusted engine static font assets keyed by asset path; survives reset_resources().
+    // Bounded by FONT_ASSET_HASHES static paths, so no eviction budget is needed.
+    asset_fonts: HashMap<String, Blob<u8>>,
     pending_assets: HashMap<u64, String>,
     pending_images: HashMap<u64, (u32, u32, (u32, u32))>,
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
     /// Device pixels per CSS pixel; scales decode hints. Zero means 1.
     decode_scale: f64,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    patterns: RefCell<HashMap<PatternCacheKey, PatternCacheValue>>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    pattern_order: RefCell<std::collections::VecDeque<PatternCacheKey>>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    pattern_cache_bytes: std::cell::Cell<usize>,
 }
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
@@ -93,6 +129,63 @@ impl ResourceStore {
         (up(hint.0), up(hint.1))
     }
 
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn insert_asset_font(&mut self, path: &str, blob: Blob<u8>) {
+        self.asset_fonts.insert(path.to_string(), blob);
+    }
+    fn bump_generation(&mut self) {
+        self.resource_generation = self.resource_generation.wrapping_add(1);
+    }
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn cached_pattern(
+        &self,
+        key: PatternCacheKey,
+        ops: &Arc<[u8]>,
+    ) -> Option<(anyrender::Pattern, usize)> {
+        let mut cache = self.patterns.borrow_mut();
+        let (cached_ops, cached_pat, _, retained) = cache.get_mut(&key)?;
+        let same_ptr = Arc::ptr_eq(cached_ops, ops);
+        if !same_ptr && cached_ops.as_ref() != ops.as_ref() {
+            return None;
+        }
+        if !same_ptr {
+            *cached_ops = Arc::clone(ops);
+        }
+        Some((cached_pat.clone(), *retained))
+    }
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn cache_pattern(
+        &self,
+        key: PatternCacheKey,
+        ops: &Arc<[u8]>,
+        pattern: anyrender::Pattern,
+        retained_bytes: usize,
+    ) {
+        let cost = ops.len().saturating_mul(8).saturating_add(retained_bytes);
+        if cost > MAX_CACHED_PATTERN_BYTES {
+            return;
+        }
+        let mut cache = self.patterns.borrow_mut();
+        let mut order = self.pattern_order.borrow_mut();
+        let mut bytes = self.pattern_cache_bytes.get();
+        if let Some((_, _, old_cost, _)) = cache.remove(&key) {
+            bytes = bytes.saturating_sub(old_cost);
+            order.retain(|k| *k != key);
+        }
+        while cache.len() >= MAX_CACHED_PATTERNS
+            || bytes.saturating_add(cost) > MAX_CACHED_PATTERN_BYTES
+        {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if let Some((_, _, old_cost, _)) = cache.remove(&oldest) {
+                bytes = bytes.saturating_sub(old_cost);
+            }
+        }
+        cache.insert(key, (Arc::clone(ops), pattern, cost, retained_bytes));
+        order.push_back(key);
+        self.pattern_cache_bytes.set(bytes.saturating_add(cost));
+    }
     fn insert_font(&mut self, key: u64, font: FontData) {
         let len = font.data.data().len();
         if let Some(old) = self.fonts.insert(key, font) {
@@ -101,6 +194,7 @@ impl ResourceStore {
         }
         self.font_bytes_total += len;
         self.font_order.push(key);
+        self.bump_generation();
         self.evict_fonts_over(FONT_BYTES_BUDGET);
     }
 
@@ -109,6 +203,7 @@ impl ResourceStore {
             let evict = self.font_order.remove(0);
             if let Some(old) = self.fonts.remove(&evict) {
                 self.font_bytes_total = self.font_bytes_total.saturating_sub(old.data.data().len());
+                self.bump_generation();
             }
         }
     }
@@ -121,12 +216,41 @@ impl ResourceStore {
         self.pending_images.keys().copied().collect()
     }
 
-    pub(crate) fn abandon_image_key(&mut self, key: u64) -> bool {
-        let removed = self.pending_images.remove(&key).is_some();
+    fn mark_broken_image(&mut self, key: u64) -> bool {
+        let mut changed = false;
         if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
             self.broken_images.clear();
+            changed = true;
         }
-        self.broken_images.insert(key);
+        let newly = self.broken_images.insert(key);
+        if newly {
+            changed = true;
+        }
+        if changed {
+            self.bump_generation();
+        }
+        newly
+    }
+
+    fn mark_broken_font(&mut self, key: u64) -> bool {
+        let mut changed = false;
+        if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
+            self.broken_fonts.clear();
+            changed = true;
+        }
+        let newly = self.broken_fonts.insert(key);
+        if newly {
+            changed = true;
+        }
+        if changed {
+            self.bump_generation();
+        }
+        newly
+    }
+
+    pub(crate) fn abandon_image_key(&mut self, key: u64) -> bool {
+        let removed = self.pending_images.remove(&key).is_some();
+        self.mark_broken_image(key);
         removed
     }
 
@@ -142,6 +266,7 @@ impl ResourceStore {
         }
         self.image_bytes_total += len;
         self.image_order.push(key);
+        self.bump_generation();
         self.evict_images_over(IMAGE_BYTES_BUDGET);
     }
 
@@ -154,6 +279,7 @@ impl ResourceStore {
             if let Some(old) = self.images.remove(&evict) {
                 self.image_bytes_total =
                     self.image_bytes_total.saturating_sub(old.data.data().len());
+                self.bump_generation();
             }
         }
     }
@@ -220,10 +346,7 @@ impl ResourceStore {
                     self.pending_images.remove(&hash);
                     stored += 1;
                 } else {
-                    if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                        self.broken_images.clear();
-                    }
-                    if self.broken_images.insert(hash) {
+                    if self.mark_broken_image(hash) {
                         let magic: Vec<u8> = body.iter().take(8).copied().collect();
                         crate::console_warn_str(&format!(
                             "[ks-replay] image decode failed (marked broken): hash={hash} w={w} h={h} format={format} len={} magic={magic:02x?}",
@@ -254,10 +377,7 @@ impl ResourceStore {
                     self.broken_fonts.remove(&hash);
                     1
                 } else {
-                    if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                        self.broken_fonts.clear();
-                    }
-                    if self.broken_fonts.insert(hash) {
+                    if self.mark_broken_font(hash) {
                         let magic: Vec<u8> = processed.iter().take(4).copied().collect();
                         crate::console_warn_str(&format!(
                             "[ks-replay] font blob is not a parseable face (marked broken): hash={hash} len={} magic={magic:02x?}",
@@ -270,6 +390,14 @@ impl ResourceStore {
             }
             FONT_DATA_REF_ASSET if !self.fonts.contains_key(&hash) => {
                 if let Ok(name) = std::str::from_utf8(body) {
+                    if let Some(blob) = self.asset_fonts.get(name).cloned() {
+                        if is_shapeable_face(blob.data(), idx) {
+                            self.insert_font(hash, FontData::new(blob, idx));
+                            self.pending_assets.remove(&hash);
+                            self.broken_fonts.remove(&hash);
+                            return 1;
+                        }
+                    }
                     self.pending_assets.insert(hash, name.to_string());
                 }
                 0
@@ -289,10 +417,7 @@ impl ResourceStore {
                 1
             }
             None => {
-                if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                    self.broken_images.clear();
-                }
-                if self.broken_images.insert(key) {
+                if self.mark_broken_image(key) {
                     crate::console_warn_str(&format!(
                         "[ks-replay] engine image decode failed (marked broken): key={key} w={w} h={h} len={}",
                         bytes.len()
@@ -313,11 +438,8 @@ impl ResourceStore {
             .map(|(k, _)| *k)
             .collect();
         if !is_shapeable_face(&processed, 0) {
-            if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                self.broken_fonts.clear();
-            }
             for key in &keys {
-                self.broken_fonts.insert(*key);
+                self.mark_broken_font(*key);
                 self.pending_assets.remove(key);
             }
             if processed.is_empty() {
@@ -335,6 +457,11 @@ impl ResourceStore {
         }
         let content_key = font_data_key(fx_hash_u64(&processed), 0);
         let blob = Blob::from(processed);
+        // Only cache trusted engine static font assets across reset_resources().
+        // Page-controlled font URLs stay scoped to the current document's fonts map.
+        if path.starts_with("/fonts/") && !path.contains("..") {
+            self.insert_asset_font(path, blob.clone());
+        }
         let mut stored = 0u32;
         for key in keys {
             self.insert_font(key, FontData::new(blob.clone(), 0));
@@ -576,41 +703,257 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+const INLINE_IMAGE_CACHE_MAX_BYTES: usize = RENDERER_IMAGE_CACHE_BYTES;
+const INLINE_IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const INLINE_IMAGE_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Cache key identifying one decoded inline image payload.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct InlineImageKey {
+    hash: u64,
+    width: u32,
+    height: u32,
+    format: u8,
+    payload_len: usize,
+}
+
+struct InlineImageEntry {
+    image: ImageData,
+    solid: Option<Color>,
+    source: Option<Box<[u8]>>,
+    bytes: usize,
+}
+
+#[inline]
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        use crate::paint::png_fast::load_v128;
+        let (left, tail_left) = left.as_chunks::<64>();
+        let (right, tail_right) = right.as_chunks::<64>();
+        for (a, b) in left.iter().zip(right) {
+            let (a_lanes, _) = a.as_chunks::<16>();
+            let (b_lanes, _) = b.as_chunks::<16>();
+            let d0 = v128_xor(load_v128(&a_lanes[0]), load_v128(&b_lanes[0]));
+            let d1 = v128_xor(load_v128(&a_lanes[1]), load_v128(&b_lanes[1]));
+            let d2 = v128_xor(load_v128(&a_lanes[2]), load_v128(&b_lanes[2]));
+            let d3 = v128_xor(load_v128(&a_lanes[3]), load_v128(&b_lanes[3]));
+            let diff = v128_or(v128_or(d0, d1), v128_or(d2, d3));
+            if v128_any_true(diff) {
+                return false;
+            }
+        }
+        tail_left == tail_right
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        left == right
+    }
+}
+
+impl InlineImageEntry {
+    fn matches_payload(&self, format: u8, payload: &[u8]) -> bool {
+        match format {
+            0 => same_bytes(self.image.data.data(), payload),
+            1 => self
+                .source
+                .as_deref()
+                .is_some_and(|src| same_bytes(src, payload)),
+            _ => false,
+        }
+    }
+}
+
+/// Bounded cache of decoded inline images, reused across frames by the cached renderer.
+#[derive(Default)]
+pub(crate) struct InlineImageCache {
+    entries: HashMap<InlineImageKey, InlineImageEntry>,
+    order: std::collections::VecDeque<InlineImageKey>,
+    total_bytes: usize,
+}
+
+impl InlineImageCache {
+    fn get(&mut self, key: InlineImageKey, payload: &[u8]) -> Option<(&ImageData, Option<Color>)> {
+        let matched = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.matches_payload(key.format, payload));
+        if !matched {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        self.entries
+            .get(&key)
+            .map(|entry| (&entry.image, entry.solid))
+    }
+
+    fn insert(
+        &mut self,
+        key: InlineImageKey,
+        image: ImageData,
+        solid: Option<Color>,
+        source: Option<Box<[u8]>>,
+        bytes: usize,
+    ) {
+        if bytes > INLINE_IMAGE_CACHE_MAX_ENTRY_BYTES || bytes > INLINE_IMAGE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= INLINE_IMAGE_CACHE_MAX_ENTRIES
+                || self.total_bytes + bytes > INLINE_IMAGE_CACHE_MAX_BYTES)
+        {
+            let oldest = self.order.pop_front().expect("order is non-empty");
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.order.push_back(key);
+        self.entries.insert(
+            key,
+            InlineImageEntry {
+                image,
+                solid,
+                source,
+                bytes,
+            },
+        );
+    }
+
+    #[cfg_attr(
+        not(any(feature = "scene-rasterizer-wasm", feature = "native-host", test)),
+        allow(dead_code, reason = "only the cached renderer resets the inline cache")
+    )]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Decodes the scene's inline images within one shared retained-byte budget.
 /// Images over the remaining budget are skipped and render as missing.
 pub(crate) fn decode_inline_images(resources: &mut DecodedResources) -> HashMap<u64, ImageData> {
     let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
     keys.sort_unstable();
-    let mut out = HashMap::new();
-    let mut remaining = IMAGE_BYTES_BUDGET;
-    for key in keys {
-        let Some(res) = resources.by_hash.get_mut(&key) else {
-            continue;
-        };
+    let entries = keys.into_iter().filter_map(|key| {
+        let res = resources.by_hash.get_mut(&key)?;
         if res.kind != ResourceKind::Image || res.data.is_empty() {
+            return None;
+        }
+        let data = std::mem::take(&mut res.data);
+        Some((key, res.width, res.height, res.format, Cow::Owned(data)))
+    });
+    decode_inline_image_entries(entries, None).0
+}
+
+fn decode_inline_image_entries<'a>(
+    entries: impl Iterator<Item = (u64, u32, u32, u8, Cow<'a, [u8]>)>,
+    mut cache: Option<&mut InlineImageCache>,
+) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
+    let mut inline_images = HashMap::new();
+    let mut inline_solid = HashMap::new();
+    let mut remaining = IMAGE_BYTES_BUDGET;
+    for (hash, width, height, format, payload) in entries {
+        let key = InlineImageKey {
+            hash,
+            width,
+            height,
+            format,
+            payload_len: payload.len(),
+        };
+        if let Some((img, solid)) = cache
+            .as_deref_mut()
+            .and_then(|c| c.get(key, payload.as_ref()))
+        {
+            let len = img.data.data().len();
+            if len > remaining {
+                continue;
+            }
+            remaining -= len;
+            inline_images.insert(hash, img.clone());
+            if let Some(color) = solid {
+                inline_solid.insert(hash, color);
+            }
             continue;
         }
-        let Some(len) = inline_rgba_len(res.width, res.height, res.format, &res.data) else {
+        let Some(len) = inline_rgba_len(width, height, format, &payload) else {
             continue;
         };
         if len > remaining {
             continue;
         }
         remaining -= len;
-        match decode_image_payload(
-            res.width,
-            res.height,
-            res.format,
-            (0, 0),
-            std::mem::take(&mut res.data).into(),
-        ) {
+        let (decoded, source_payload) = match format {
+            1 => (
+                decode_image_payload(
+                    width,
+                    height,
+                    format,
+                    (0, 0),
+                    Cow::Borrowed(payload.as_ref()),
+                ),
+                Some(payload),
+            ),
+            _ => (
+                decode_image_payload(width, height, format, (0, 0), payload),
+                None,
+            ),
+        };
+        match decoded {
             Some(img) if img.data.data().len() == len => {
-                out.insert(key, img);
+                let solid = opaque_solid_color(&img);
+                if let Some(c) = cache.as_deref_mut() {
+                    let source = source_payload.map(|p| p.into_owned().into_boxed_slice());
+                    let bytes = len + source.as_ref().map_or(0, |s| s.len());
+                    c.insert(key, img.clone(), solid, source, bytes);
+                }
+                inline_images.insert(hash, img);
+                if let Some(color) = solid {
+                    inline_solid.insert(hash, color);
+                }
             }
             _ => remaining += len,
         }
     }
-    out
+    (inline_images, inline_solid)
+}
+
+/// Decodes the scene's inline images from borrowed payloads, reusing cached decodes.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn decode_inline_images_borrowed(
+    resources: &scene_decode::BorrowedResources<'_>,
+    cache: Option<&mut InlineImageCache>,
+) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
+    let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
+    keys.sort_unstable();
+    let entries = keys.into_iter().filter_map(|hash| {
+        let res = resources.by_hash.get(&hash)?;
+        if res.kind != ResourceKind::Image || res.data.is_empty() {
+            return None;
+        }
+        Some((
+            hash,
+            res.width,
+            res.height,
+            res.format,
+            Cow::Borrowed(res.data),
+        ))
+    });
+    decode_inline_image_entries(entries, cache)
 }
 
 fn opaque_solid_color(img: &ImageData) -> Option<Color> {
@@ -632,16 +975,60 @@ struct ReplayContext<'a> {
     inline_solid: HashMap<u64, Color>,
     fonts_by_id: HashMap<u32, Option<FontData>>,
     image_scale: HashMap<u64, Affine>,
+    pattern_fallback_tiles_remaining: std::cell::Cell<usize>,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn pattern_resource_fingerprint(
+    fonts_by_id: &HashMap<u32, Option<FontData>>,
+    inline_images: &HashMap<u64, ImageData>,
+    image_scale: &HashMap<u64, Affine>,
+) -> u64 {
+    let mut bytes = Vec::new();
+    let mut font_ids: Vec<u32> = fonts_by_id.keys().copied().collect();
+    font_ids.sort_unstable();
+    bytes.extend_from_slice(&(font_ids.len() as u32).to_le_bytes());
+    for id in font_ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        match fonts_by_id[&id].as_ref() {
+            Some(font) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&font.data.id().to_le_bytes());
+                bytes.extend_from_slice(&font.index.to_le_bytes());
+            }
+            None => bytes.push(0),
+        }
+    }
+    let mut image_hashes: Vec<u64> = inline_images.keys().copied().collect();
+    image_hashes.sort_unstable();
+    bytes.extend_from_slice(&(image_hashes.len() as u32).to_le_bytes());
+    for hash in image_hashes {
+        let image = &inline_images[&hash];
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        bytes.extend_from_slice(&image.data.id().to_le_bytes());
+        bytes.extend_from_slice(&image.width.to_le_bytes());
+        bytes.extend_from_slice(&image.height.to_le_bytes());
+    }
+    let mut scale_hashes: Vec<u64> = image_scale.keys().copied().collect();
+    scale_hashes.sort_unstable();
+    bytes.extend_from_slice(&(scale_hashes.len() as u32).to_le_bytes());
+    for hash in scale_hashes {
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        for coeff in image_scale[&hash].as_coeffs() {
+            bytes.extend_from_slice(&coeff.to_bits().to_le_bytes());
+        }
+    }
+    fx_hash_u64(&bytes)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a> ReplayContext<'a> {
-    fn new(store: &'a ResourceStore, resources: &mut DecodedResources) -> Self {
-        let inline_images = decode_inline_images(resources);
-        let inline_solid = inline_images
-            .iter()
-            .filter_map(|(hash, img)| Some((*hash, opaque_solid_color(img)?)))
-            .collect();
+    fn new(
+        store: &'a ResourceStore,
+        resources: &scene_decode::BorrowedResources<'_>,
+        inline_cache: Option<&mut InlineImageCache>,
+    ) -> Self {
+        let (inline_images, inline_solid) = decode_inline_images_borrowed(resources, inline_cache);
         let mut fonts_by_id = HashMap::new();
         for (font_id, meta) in &resources.font_meta {
             fonts_by_id.insert(
@@ -658,6 +1045,7 @@ impl<'a> ReplayContext<'a> {
             inline_solid,
             fonts_by_id,
             image_scale: HashMap::new(),
+            pattern_fallback_tiles_remaining: std::cell::Cell::new(MAX_PATTERN_FALLBACK_TILES),
         };
         for (hash, res) in &resources.by_hash {
             let dims = ctx.image(*hash).map(|img| (img.width, img.height));
@@ -696,6 +1084,24 @@ impl<'a> ReplayContext<'a> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct GradientCacheEntry {
+    stops: Arc<[scene_decode::DecodedGradientStop]>,
+    kind: scene_decode::DecodedGradientKind,
+    extend: u8,
+    interpolation_cs: u8,
+    hue_direction: u8,
+    interpolation_alpha_space: u8,
+    gradient: peniko::Gradient,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct PatternCacheEntry {
+    tile_bits: [u32; 4],
+    ops: Arc<[u8]>,
+    pattern: Option<anyrender::Pattern>,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayVisitor<'a, 'b, S: PaintScene> {
     scene: &'a mut S,
     /// Device scale applied to every scene transform; brush transforms stay in shape space.
@@ -704,8 +1110,10 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     missing_fonts: u32,
     missing_images: u32,
     text_runs: u32,
-    /// Per clip layer in push order, whether it must stay a layer (see `LayerComposeScan`).
+    /// Per clip layer in push order, whether it must stay a layer (see `CompositionScan`).
     clip_needs_layer: Vec<bool>,
+    /// Fallback for `clip_needs_layer` when the pre-scan was skipped via `TAG_SCENE_META`.
+    default_clip_needs_layer: bool,
     next_clip: usize,
     open_clip_paths: Vec<bool>,
     /// The scene holds text from `on_glyph_text` that the next glyph run must consume.
@@ -720,18 +1128,55 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     pending_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
     /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
     pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
+    /// Reusable `BezPath` scratch buffer so draw ops avoid per-call `Vec<PathEl>` allocations.
+    path_buf: BezPath,
+    /// Current `PAINT_PATTERN` sub-scene nesting depth (capped at `MAX_PATTERN_DEPTH`).
+    pattern_depth: u8,
+    /// One-entry cache for the last gradient brush rebuilt for a paint.
+    gradient_cache: Option<GradientCacheEntry>,
+    /// One-entry cache for the last pattern rebuilt for a paint.
+    pattern_cache: Option<PatternCacheEntry>,
+    /// Image/font bytes retained by brushes recorded in this visitor's scene.
+    retained_bytes: usize,
+    /// Lazily computed resource fingerprint for pattern cache keys.
+    pattern_resource_fingerprint: Option<u64>,
+    /// Visible area in this visitor's coordinate space, for culling pattern fallbacks.
+    cull_rect: Option<kurbo::Rect>,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
+    let rect = kurbo::Rect::new(
+        tile[0] as f64,
+        tile[1] as f64,
+        tile[2] as f64,
+        tile[3] as f64,
+    );
+    let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
+        return false;
+    };
+    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PIXEL_EDGE_EPSILON: f64 = 1e-3;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn is_whole_pixel_rect(
-    base: Affine,
-    transform: DecodedTransform,
-    clip_path: &[DecodedPathEl],
-) -> bool {
+fn is_whole_pixel_rect_coords(base: Affine, transform: DecodedTransform, rect: [f32; 4]) -> bool {
     let t = base * affine(transform);
+    let c = t.as_coeffs();
+    if c[1] != 0.0 || c[2] != 0.0 {
+        return false;
+    }
+    let on_edge = |v: f64| (v - v.round()).abs() <= PIXEL_EDGE_EPSILON;
+    let p0 = t * Point::new(rect[0] as f64, rect[1] as f64);
+    let p1 = t * Point::new(rect[2] as f64, rect[3] as f64);
+    on_edge(p0.x) && on_edge(p0.y) && on_edge(p1.x) && on_edge(p1.y)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl]) -> bool {
+    let t = affine(transform);
     let c = t.as_coeffs();
     if c[1] != 0.0 || c[2] != 0.0 {
         return false;
@@ -768,137 +1213,28 @@ fn is_whole_pixel_rect(
     })
 }
 
-#[derive(Default)]
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-struct LayerComposeScan {
-    non_source_over: bool,
-    /// Per clip layer in push order: whether a non-SourceOver layer or a mask layer opens inside
-    /// it. Clipping each draw is only equivalent to a clip layer when every draw composites
-    /// SourceOver, so only such clips must stay layers.
-    clip_needs_layer: Vec<bool>,
-    /// One entry per open layer: its index in `clip_needs_layer` if it is a clip layer.
-    open_clips: Vec<Option<usize>>,
-    /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
-    has_filter: bool,
-    dimensions: (u32, u32),
-    /// Device scale, so clip edges are tested in device pixels.
-    base: Affine,
-    depth: u32,
-    unbalanced: bool,
-    opaque_background: bool,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl SceneVisitor for LayerComposeScan {
-    fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-        self.has_filter = true;
-    }
-    fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-        self.has_filter = true;
-    }
-    fn on_push_layer(
-        &mut self,
-        _: u8,
-        compose: u8,
-        _: f32,
-        _: DecodedTransform,
-        _: &[DecodedPathEl],
-    ) {
-        if compose_from_u8(compose) != peniko::Compose::SrcOver {
-            self.mark_non_source_over();
-        }
-        self.open_clips.push(None);
-        self.depth += 1;
-    }
-    fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.open_clips.push(Some(self.clip_needs_layer.len()));
-        self.clip_needs_layer.push(false);
-        self.depth += 1;
-    }
-    // Backends composite a mask layer with DestIn.
-    fn on_push_mask_layer(&mut self, _: DecodedMaskMode, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.mark_non_source_over();
-        self.open_clips.push(None);
-        self.depth += 1;
-    }
-    fn on_pop_layer(&mut self) {
-        self.unbalanced |= self.depth == 0;
-        self.depth = self.depth.saturating_sub(1);
-        self.open_clips.pop();
-    }
-    fn on_fill(
-        &mut self,
-        _: DecodedFillRule,
-        transform: DecodedTransform,
-        _: Option<DecodedTransform>,
-        paint: DecodedPaint,
-        path: &[DecodedPathEl],
-    ) {
-        if !self.opaque_background
-            && self.depth == 0
-            && matches!(paint, DecodedPaint::Solid { a: 255, .. })
-            && transform.is_identity()
-            && is_whole_pixel_rect(self.base, transform, path)
-        {
-            let bounds = bez_path(path).bounding_box();
-            self.opaque_background = bounds.x0 <= 0.0
-                && bounds.y0 <= 0.0
-                && bounds.x1 >= self.dimensions.0 as f64
-                && bounds.y1 >= self.dimensions.1 as f64;
-        }
-    }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "LayerComposeScan implements the ordered KSC0 stroke callback."
-    )]
-    fn on_stroke(
-        &mut self,
-        _: f32,
-        _: f32,
-        _: DecodedCap,
-        _: DecodedJoin,
-        _: f32,
-        _: &[f32],
-        _: DecodedTransform,
-        _: Option<DecodedTransform>,
-        _: DecodedPaint,
-        _: &[DecodedPathEl],
-    ) {
-    }
-    fn on_glyph_run(
-        &mut self,
-        _: u32,
-        _: f32,
-        _: &[i16],
-        _: DecodedTransform,
-        _: DecodedPaint,
-        _: &[(u32, f32, f32)],
-    ) {
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl LayerComposeScan {
-    fn mark_non_source_over(&mut self) {
-        self.non_source_over = true;
-        for index in self.open_clips.iter().flatten() {
-            self.clip_needs_layer[*index] = true;
-        }
-    }
-}
-
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn scan_layer_composition(
     scene_bytes: &[u8],
     dimensions: (u32, u32),
-    scale: f64,
-) -> LayerComposeScan {
-    let mut scan = LayerComposeScan {
-        dimensions,
-        base: Affine::scale(scale),
-        ..Default::default()
-    };
-    if scene_decode::decode(scene_bytes, &mut scan).is_err() {
+) -> scene_decode::CompositionScan {
+    let ident = DecodedTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let (mut scan, res) = scene_decode::scan_composition_ops(
+        scene_bytes,
+        |path| {
+            if is_whole_pixel_rect(ident, path) {
+                let bounds = bez_path(path).bounding_box();
+                bounds.x0 <= 0.0
+                    && bounds.y0 <= 0.0
+                    && bounds.x1 >= dimensions.0 as f64
+                    && bounds.y1 >= dimensions.1 as f64
+            } else {
+                false
+            }
+        },
+        |compose| compose_from_u8(compose) != peniko::Compose::SrcOver,
+    );
+    if res.is_err() {
         scan.non_source_over = true;
         scan.clip_needs_layer.fill(true);
     }
@@ -924,8 +1260,8 @@ fn affine(t: DecodedTransform) -> Affine {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn bez_path(els: &[DecodedPathEl]) -> BezPath {
-    let mut p = BezPath::new();
+fn fill_bez_path(p: &mut BezPath, els: &[DecodedPathEl]) {
+    p.truncate(0);
     for el in els {
         match *el {
             DecodedPathEl::Move { x, y } => p.move_to(Point::new(x as f64, y as f64)),
@@ -949,6 +1285,12 @@ fn bez_path(els: &[DecodedPathEl]) -> BezPath {
             DecodedPathEl::Close => p.close_path(),
         }
     }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn bez_path(els: &[DecodedPathEl]) -> BezPath {
+    let mut p = BezPath::with_capacity(els.len());
+    fill_bez_path(&mut p, els);
     p
 }
 
@@ -1020,13 +1362,151 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
     }
 
-    fn fill_with_paint(
+    fn ensure_gradient(&mut self, g: &scene_decode::DecodedGradient) {
+        let matches = self.gradient_cache.as_ref().is_some_and(|entry| {
+            Arc::ptr_eq(&entry.stops, &g.stops)
+                && entry.kind == g.kind
+                && entry.extend == g.extend
+                && entry.interpolation_cs == g.interpolation_cs
+                && entry.hue_direction == g.hue_direction
+                && entry.interpolation_alpha_space == g.interpolation_alpha_space
+        });
+        if !matches {
+            self.gradient_cache = Some(GradientCacheEntry {
+                stops: Arc::clone(&g.stops),
+                kind: g.kind,
+                extend: g.extend,
+                interpolation_cs: g.interpolation_cs,
+                hue_direction: g.hue_direction,
+                interpolation_alpha_space: g.interpolation_alpha_space,
+                gradient: g.to_peniko_gradient(),
+            });
+        }
+    }
+
+    fn rebuild_pattern(
+        &mut self,
+        tile: [f32; 4],
+        ops: &Arc<[u8]>,
+        ops_hash: u64,
+    ) -> Option<anyrender::Pattern> {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return None;
+        }
+        if !tile.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let width = tile[2] as f64 - tile[0] as f64;
+        let height = tile[3] as f64 - tile[1] as f64;
+        if !(width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let tile_rect = kurbo::Rect::new(
+            tile[0] as f64,
+            tile[1] as f64,
+            tile[2] as f64,
+            tile[3] as f64,
+        );
+        let tile_bits = [
+            tile[0].to_bits(),
+            tile[1].to_bits(),
+            tile[2].to_bits(),
+            tile[3].to_bits(),
+        ];
+        if let Some(cached) = &self.pattern_cache {
+            if cached.tile_bits == tile_bits && Arc::ptr_eq(&cached.ops, ops) {
+                return cached.pattern.clone();
+            }
+        }
+        let resource_fingerprint = match self.pattern_resource_fingerprint {
+            Some(value) => value,
+            None => {
+                let value = pattern_resource_fingerprint(
+                    &self.ctx.fonts_by_id,
+                    &self.ctx.inline_images,
+                    &self.ctx.image_scale,
+                );
+                self.pattern_resource_fingerprint = Some(value);
+                value
+            }
+        };
+        let cache_key = PatternCacheKey {
+            tile_bits,
+            ops_hash,
+            ops_len: ops.len(),
+            resource_generation: self.ctx.store.resource_generation,
+            resource_fingerprint,
+            pattern_depth: self.pattern_depth,
+        };
+        if let Some((pat, retained)) = self.ctx.store.cached_pattern(cache_key, ops) {
+            self.retained_bytes = self.retained_bytes.saturating_add(retained);
+            self.pattern_cache = Some(PatternCacheEntry {
+                tile_bits,
+                ops: Arc::clone(ops),
+                pattern: Some(pat.clone()),
+            });
+            return Some(pat);
+        }
+        let mut sub_scene = anyrender::Scene::new();
+        let mut sub_vis = ReplayVisitor {
+            scene: &mut sub_scene,
+            base: Affine::IDENTITY,
+            ctx: self.ctx,
+            missing_fonts: 0,
+            missing_images: 0,
+            text_runs: 0,
+            clip_needs_layer: Vec::new(),
+            default_clip_needs_layer: true,
+            next_clip: 0,
+            open_clip_paths: Vec::new(),
+            glyph_text_pending: false,
+            aliased: false,
+            rect_clip: false,
+            has_filter: false,
+            pending_filter: None,
+            pending_backdrop_filter: None,
+            path_buf: BezPath::new(),
+            pattern_depth: self.pattern_depth + 1,
+            gradient_cache: None,
+            pattern_cache: None,
+            retained_bytes: 0,
+            pattern_resource_fingerprint: None,
+            cull_rect: Some(tile_rect),
+        };
+        if scene_decode::decode_sub_ops(ops.as_ref(), &mut sub_vis).is_err() {
+            self.pattern_cache = Some(PatternCacheEntry {
+                tile_bits,
+                ops: Arc::clone(ops),
+                pattern: None,
+            });
+            return None;
+        }
+        let cacheable = sub_vis.missing_fonts == 0 && sub_vis.missing_images == 0;
+        let retained_bytes = sub_vis.retained_bytes;
+        self.missing_fonts += sub_vis.missing_fonts;
+        self.missing_images += sub_vis.missing_images;
+        self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
+        let pattern = anyrender::Pattern::new(sub_scene, tile_rect);
+        self.pattern_cache = Some(PatternCacheEntry {
+            tile_bits,
+            ops: Arc::clone(ops),
+            pattern: Some(pattern.clone()),
+        });
+        if cacheable {
+            self.ctx
+                .store
+                .cache_pattern(cache_key, ops, pattern.clone(), retained_bytes);
+        }
+        Some(pattern)
+    }
+
+    fn fill_with_paint<Sh: kurbo::Shape>(
         &mut self,
         rule: Fill,
         t: Affine,
         brush_transform: Option<Affine>,
         paint: &DecodedPaint,
-        path: &BezPath,
+        path: &Sh,
         aa: AntiAliasing,
     ) {
         match paint {
@@ -1035,13 +1515,19 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     .fill(rule, t, solid(*r, *g, *b, *a), None, path, aa);
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
-                self.scene.fill(rule, t, &pg, brush_transform, path, aa);
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
+                self.scene.fill(rule, t, pg, brush_transform, path, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(color) = self.ctx.solid_image(*content_hash) {
                     self.scene.fill(rule, t, color, None, path, aa);
                 } else if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
@@ -1052,7 +1538,144 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                if !pattern_raster_fits(*tile, t * brush_transform.unwrap_or(Affine::IDENTITY)) {
+                    self.replay_pattern_tiles(rule, t, brush_transform, *tile, ops, t, path);
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
+                    self.scene.fill(
+                        rule,
+                        t,
+                        anyrender::PaintRef::Pattern(&pat),
+                        brush_transform,
+                        path,
+                        aa,
+                    );
+                }
+            }
         }
+    }
+
+    /// Replay an oversized pattern tile as clipped vector content, one tile at a time.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tile replay mirrors the PaintScene call fields."
+    )]
+    fn replay_pattern_tiles<Sh: Shape>(
+        &mut self,
+        rule: Fill,
+        t: Affine,
+        brush_transform: Option<Affine>,
+        tile: [f32; 4],
+        ops: &Arc<[u8]>,
+        clip_transform: Affine,
+        clip_shape: &Sh,
+    ) {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
+        }
+        if !tile.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let tile_w = tile[2] as f64 - tile[0] as f64;
+        let tile_h = tile[3] as f64 - tile[1] as f64;
+        if !(tile_w > 0.0 && tile_h > 0.0) {
+            return;
+        }
+        let bt = brush_transform.unwrap_or(Affine::IDENTITY);
+        let pattern_to_painter = t * bt;
+        if bt.determinant() == 0.0 || pattern_to_painter.determinant() == 0.0 {
+            return;
+        }
+        let bounds = bt.inverse().transform_rect_bbox(clip_shape.bounding_box());
+        if !bounds.is_finite() || bounds.is_zero_area() {
+            return;
+        }
+        let tx0 = tile[0] as f64;
+        let ty0 = tile[1] as f64;
+        let first_x = ((bounds.x0 - tx0) / tile_w).floor();
+        let last_x = ((bounds.x1 - tx0) / tile_w).ceil();
+        let first_y = ((bounds.y0 - ty0) / tile_h).floor();
+        let last_y = ((bounds.y1 - ty0) / tile_h).ceil();
+        if !(first_x.is_finite()
+            && last_x.is_finite()
+            && first_y.is_finite()
+            && last_y.is_finite()
+            && last_x > first_x
+            && last_y > first_y)
+        {
+            return;
+        }
+        let tile_rect = kurbo::Rect::new(tx0, ty0, tx0 + tile_w, ty0 + tile_h);
+        self.scene.push_clip_layer(rule, clip_transform, clip_shape);
+        'tiles: for ty in (first_y as i64)..(last_y as i64) {
+            for tx in (first_x as i64)..(last_x as i64) {
+                let remaining = self.ctx.pattern_fallback_tiles_remaining.get();
+                if remaining == 0 {
+                    break 'tiles;
+                }
+                self.ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
+                let tile_transform = pattern_to_painter
+                    * Affine::translate((tx as f64 * tile_w, ty as f64 * tile_h));
+                self.scene
+                    .push_clip_layer(Fill::NonZero, tile_transform, &tile_rect);
+                let mut tile_scene = anyrender::Scene::new();
+                let (stats, res) = {
+                    let mut child = ReplayVisitor {
+                        scene: &mut tile_scene,
+                        base: Affine::IDENTITY,
+                        ctx: self.ctx,
+                        missing_fonts: 0,
+                        missing_images: 0,
+                        text_runs: 0,
+                        clip_needs_layer: Vec::new(),
+                        default_clip_needs_layer: true,
+                        next_clip: 0,
+                        open_clip_paths: Vec::new(),
+                        glyph_text_pending: false,
+                        aliased: false,
+                        rect_clip: false,
+                        has_filter: false,
+                        pending_filter: None,
+                        pending_backdrop_filter: None,
+                        path_buf: BezPath::new(),
+                        pattern_depth: self.pattern_depth + 1,
+                        gradient_cache: None,
+                        pattern_cache: None,
+                        retained_bytes: 0,
+                        pattern_resource_fingerprint: None,
+                        cull_rect: Some(tile_rect),
+                    };
+                    let res = scene_decode::decode_sub_ops(ops.as_ref(), &mut child);
+                    (
+                        (
+                            child.missing_fonts,
+                            child.missing_images,
+                            child.text_runs,
+                            child.retained_bytes,
+                        ),
+                        res,
+                    )
+                };
+                if res.is_ok() {
+                    tile_scene.replay(&mut *self.scene, tile_transform);
+                }
+                self.missing_fonts += stats.0;
+                self.missing_images += stats.1;
+                self.text_runs += stats.2;
+                self.retained_bytes = self.retained_bytes.saturating_add(stats.3);
+                self.scene.pop_layer();
+                if res.is_err() {
+                    break 'tiles;
+                }
+            }
+        }
+        self.scene.pop_layer();
     }
 }
 
@@ -1135,10 +1758,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         clip_path: &[DecodedPathEl],
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
-        let clip = bez_path(clip_path);
+        fill_bez_path(&mut self.path_buf, clip_path);
         // anyrender's filter graph needs the painted content's bounds to size
         // its filter region; the layer's clip is the content the filter sees.
-        let filter_bounds = clip.bounding_box();
+        let filter_bounds = self.path_buf.bounding_box();
         let filter = self
             .pending_filter
             .take()
@@ -1155,7 +1778,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             blend,
             alpha,
             self.base * affine(transform),
-            &clip,
+            &self.path_buf,
             filter,
             backdrop_filter,
         );
@@ -1163,32 +1786,52 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
+        self.next_clip += 1;
+        // Axis-aligned rects arrive via `on_push_clip_rect`; a stray rect marker must not leak.
+        self.rect_clip = false;
+        fill_bez_path(&mut self.path_buf, clip_path);
+        self.scene
+            .push_clip_layer(Fill::NonZero, self.base * affine(transform), &self.path_buf);
+        self.open_clip_paths.push(false);
+    }
+
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
         let clip = self.next_clip;
         self.next_clip += 1;
-        // A clip the scan did not see (it stopped at a decode error) stays a layer.
-        let needs_layer = self.clip_needs_layer.get(clip).copied().unwrap_or(true);
-        // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
-        // layer, as it does when blitz-paint draws into it directly. Skip that fast path
-        // for filtered scenes so composited filter outputs stay clipped.
+        let needs_layer = self
+            .clip_needs_layer
+            .get(clip)
+            .copied()
+            .unwrap_or(self.default_clip_needs_layer);
+        let r = kurbo::Rect::new(
+            rect[0] as f64,
+            rect[1] as f64,
+            rect[2] as f64,
+            rect[3] as f64,
+        );
         if std::mem::take(&mut self.rect_clip) && !self.has_filter {
-            let rect = bez_path(clip_path).bounding_box();
             self.scene
-                .push_clip_layer(Fill::NonZero, self.base * affine(transform), &rect);
+                .push_clip_layer(Fill::NonZero, self.base * affine(transform), &r);
             self.open_clip_paths.push(false);
             return;
         }
-        let as_path = !needs_layer && is_whole_pixel_rect(self.base, transform, clip_path);
+        let as_path = !needs_layer && is_whole_pixel_rect_coords(self.base, transform, rect);
         if as_path {
-            self.scene.push_clip_path(
-                Fill::NonZero,
-                self.base * affine(transform),
-                &bez_path(clip_path),
-            );
+            self.scene
+                .push_clip_path(Fill::NonZero, self.base * affine(transform), &r);
         } else {
+            // Pass a BezPath so anyrender_vello_cpu isolates a real layer for filtered or
+            // non-SourceOver clips instead of collapsing to `push_clip_rect`.
+            self.path_buf.truncate(0);
+            self.path_buf.move_to(Point::new(r.x0, r.y0));
+            self.path_buf.line_to(Point::new(r.x1, r.y0));
+            self.path_buf.line_to(Point::new(r.x1, r.y1));
+            self.path_buf.line_to(Point::new(r.x0, r.y1));
+            self.path_buf.close_path();
             self.scene.push_clip_layer(
                 Fill::NonZero,
                 self.base * affine(transform),
-                &bez_path(clip_path),
+                &self.path_buf,
             );
         }
         self.open_clip_paths.push(as_path);
@@ -1204,8 +1847,9 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             DecodedMaskMode::Alpha => MaskMode::Alpha,
             DecodedMaskMode::Luminance => MaskMode::Luminance,
         };
+        fill_bez_path(&mut self.path_buf, clip_path);
         if std::mem::take(&mut self.rect_clip) {
-            let rect = bez_path(clip_path).bounding_box();
+            let rect = self.path_buf.bounding_box();
             self.scene
                 .push_mask_layer(Fill::NonZero, mode, self.base * affine(transform), &rect);
         } else {
@@ -1213,7 +1857,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 Fill::NonZero,
                 mode,
                 self.base * affine(transform),
-                &bez_path(clip_path),
+                &self.path_buf,
             );
         }
         self.open_clip_paths.push(false);
@@ -1235,6 +1879,29 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         }
     }
 
+    fn on_fill_rect(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        let rule = match fill_rule {
+            DecodedFillRule::NonZero => Fill::NonZero,
+            DecodedFillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let bt = brush_transform.map(affine);
+        let aa = self.take_anti_aliasing();
+        let r = kurbo::Rect::new(
+            rect[0] as f64,
+            rect[1] as f64,
+            rect[2] as f64,
+            rect[3] as f64,
+        );
+        self.fill_with_paint(rule, self.base * affine(transform), bt, &paint, &r, aa);
+    }
+
     fn on_fill(
         &mut self,
         fill_rule: DecodedFillRule,
@@ -1247,10 +1914,12 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             DecodedFillRule::NonZero => Fill::NonZero,
             DecodedFillRule::EvenOdd => Fill::EvenOdd,
         };
-        let p = bez_path(path);
         let bt = brush_transform.map(affine);
         let aa = self.take_anti_aliasing();
+        let mut p = std::mem::take(&mut self.path_buf);
+        fill_bez_path(&mut p, path);
         self.fill_with_paint(rule, self.base * affine(transform), bt, &paint, &p, aa);
+        self.path_buf = p;
     }
 
     #[allow(
@@ -1289,27 +1958,67 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         }
         let t = self.base * affine(transform);
         let bt_wire = brush_transform.map(affine);
-        let p = bez_path(path);
+        fill_bez_path(&mut self.path_buf, path);
         let aa = self.take_anti_aliasing();
         match &paint {
             DecodedPaint::Solid { r, g, b, a } => {
                 self.scene
-                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &p, aa);
+                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &self.path_buf, aa);
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
-                self.scene.stroke(&style, t, &pg, bt_wire, &p, aa);
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
+                self.scene
+                    .stroke(&style, t, pg, bt_wire, &self.path_buf, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
                         sampler: image_sampler(),
                     };
-                    self.scene.stroke(&style, t, brush.as_ref(), bt, &p, aa);
+                    self.scene
+                        .stroke(&style, t, brush.as_ref(), bt, &self.path_buf, aa);
                 } else {
                     self.missing_images += 1;
+                }
+            }
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                let total = t * bt_wire.unwrap_or(Affine::IDENTITY);
+                if !pattern_raster_fits(*tile, total) {
+                    let [a, b, c, d, _, _] = total.as_coeffs();
+                    let scale = a.hypot(b).max(c.hypot(d));
+                    let tolerance = if scale > 0.0 { 0.1 / scale } else { 0.1 };
+                    let outline = kurbo::stroke(
+                        self.path_buf.path_elements(tolerance),
+                        &style,
+                        &kurbo::StrokeOpts::default(),
+                        tolerance,
+                    );
+                    self.replay_pattern_tiles(Fill::NonZero, t, bt_wire, *tile, ops, t, &outline);
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
+                    let p = std::mem::take(&mut self.path_buf);
+                    self.scene.stroke(
+                        &style,
+                        t,
+                        anyrender::PaintRef::Pattern(&pat),
+                        bt_wire,
+                        &p,
+                        aa,
+                    );
+                    self.path_buf = p;
                 }
             }
         }
@@ -1338,6 +2047,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             self.missing_fonts += 1;
             return;
         };
+        self.retained_bytes = self.retained_bytes.saturating_add(font.data.data().len());
         let glyph_iter = glyphs.iter().map(|(id, x, y)| AnyGlyph {
             id: *id,
             x: *x,
@@ -1349,7 +2059,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 self.scene.draw_glyphs(
                     font,
                     font_size,
-                    true,
+                    GlyphPixelSnap::Hinted,
                     normalized_coords,
                     Vec2::ZERO,
                     Fill::NonZero,
@@ -1362,15 +2072,20 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 );
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
                 self.scene.draw_glyphs(
                     font,
                     font_size,
-                    true,
+                    GlyphPixelSnap::Hinted,
                     normalized_coords,
                     Vec2::ZERO,
                     Fill::NonZero,
-                    &pg,
+                    pg,
                     1.0,
                     t,
                     None,
@@ -1380,6 +2095,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let brush = ImageBrush {
                         image: img.clone(),
                         sampler: image_sampler(),
@@ -1387,7 +2103,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.scene.draw_glyphs(
                         font,
                         font_size,
-                        true,
+                        GlyphPixelSnap::Hinted,
                         normalized_coords,
                         Vec2::ZERO,
                         Fill::NonZero,
@@ -1400,6 +2116,69 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     );
                 } else {
                     self.missing_images += 1;
+                }
+            }
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                if !pattern_raster_fits(*tile, t) {
+                    if self.ctx.pattern_fallback_tiles_remaining.get() == 0 {
+                        if glyph_text_pending {
+                            self.scene.glyph_text("", &[]);
+                        }
+                        return;
+                    }
+                    if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
+                        let ctx = self.ctx;
+                        let cull_rect = self.cull_rect;
+                        let scene = &mut *self.scene;
+                        anyrender::draw_glyphs_pattern_tiles_with(
+                            scene,
+                            &pat,
+                            font,
+                            font_size,
+                            GlyphPixelSnap::Hinted,
+                            normalized_coords,
+                            Vec2::ZERO,
+                            Fill::NonZero,
+                            1.0,
+                            t,
+                            None,
+                            glyph_iter,
+                            cull_rect,
+                            |painter, tile_transform| {
+                                let remaining = ctx.pattern_fallback_tiles_remaining.get();
+                                if remaining == 0 {
+                                    return;
+                                }
+                                ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
+                                pat.scene().replay(painter, tile_transform);
+                            },
+                        );
+                    } else if glyph_text_pending {
+                        self.scene.glyph_text("", &[]);
+                    }
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
+                    self.scene.draw_glyphs(
+                        font,
+                        font_size,
+                        GlyphPixelSnap::Hinted,
+                        normalized_coords,
+                        Vec2::ZERO,
+                        Fill::NonZero,
+                        anyrender::PaintRef::Pattern(&pat),
+                        1.0,
+                        t,
+                        None,
+                        glyph_iter,
+                        AntiAliasing::Enabled,
+                    );
+                } else if glyph_text_pending {
+                    self.scene.glyph_text("", &[]);
                 }
             }
         }
@@ -1474,23 +2253,68 @@ pub(crate) fn replay_into<S: PaintScene>(
     store: &ResourceStore,
     target: &mut S,
 ) -> Result<ReplayStats, String> {
-    replay_into_scaled(scene_bytes, store, target, 1.0)
+    replay_into_with_cache(scene_bytes, store, target, None, 1.0)
 }
 
 /// Replay a scene multiplied by a device scale: CSS-pixel coordinates in, device pixels out.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-pub(crate) fn replay_into_scaled<S: PaintScene>(
+pub(crate) fn replay_into_with_cache<S: PaintScene>(
     scene_bytes: &[u8],
     store: &ResourceStore,
     target: &mut S,
+    inline_cache: Option<&mut InlineImageCache>,
     scale: f64,
 ) -> Result<ReplayStats, String> {
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
-    let mut resources =
-        scene_decode::parse_resources(scene_bytes, &header).map_err(|e| e.to_string())?;
-    let ctx = ReplayContext::new(store, &mut resources);
-    let mut composition =
-        scan_layer_composition(scene_bytes, raster_dimensions(&header, 1.0), scale);
+    let resources =
+        scene_decode::parse_resources_borrowed(scene_bytes, &header).map_err(|e| e.to_string())?;
+    let ctx = ReplayContext::new(store, &resources, inline_cache);
+    let cull_rect = (header.viewport_w > 0 && header.render_h > 0).then(|| {
+        kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(header.viewport_w) * scale,
+            f64::from(header.render_h) * scale,
+        )
+    });
+    // The opaque check runs in CSS pixels; a fractional scaled edge leaves a translucent last row
+    // or column in the rounded-up frame.
+    let frame_edges_whole = {
+        let (w, h) = raster_dimensions(&header, 1.0);
+        (f64::from(w) * scale).fract() == 0.0 && (f64::from(h) * scale).fract() == 0.0
+    };
+    let (mut composition, default_clip_needs_layer) =
+        if let Some(flags) = scene_decode::peek_scene_meta(scene_bytes, &header) {
+            use crate::paint::scene_record::{
+                SCENE_FLAG_HAS_FILTER, SCENE_FLAG_HAS_NON_SOURCE_OVER, SCENE_FLAG_OPAQUE_BG,
+                SCENE_FLAG_UNBALANCED,
+            };
+            let has_filter = flags & SCENE_FLAG_HAS_FILTER != 0;
+            let non_source_over = flags & SCENE_FLAG_HAS_NON_SOURCE_OVER != 0;
+            if non_source_over && !has_filter {
+                (
+                    scan_layer_composition(scene_bytes, raster_dimensions(&header, 1.0)),
+                    true,
+                )
+            } else {
+                (
+                    scene_decode::CompositionScan {
+                        non_source_over,
+                        clip_needs_layer: Vec::new(),
+                        has_filter,
+                        depth: 0,
+                        unbalanced: flags & SCENE_FLAG_UNBALANCED != 0,
+                        opaque_background: flags & SCENE_FLAG_OPAQUE_BG != 0,
+                    },
+                    has_filter,
+                )
+            }
+        } else {
+            (
+                scan_layer_composition(scene_bytes, raster_dimensions(&header, 1.0)),
+                true,
+            )
+        };
     let mut vis = ReplayVisitor {
         scene: target,
         base: Affine::scale(scale),
@@ -1499,6 +2323,7 @@ pub(crate) fn replay_into_scaled<S: PaintScene>(
         missing_images: 0,
         text_runs: 0,
         clip_needs_layer: std::mem::take(&mut composition.clip_needs_layer),
+        default_clip_needs_layer,
         next_clip: 0,
         open_clip_paths: Vec::new(),
         glyph_text_pending: false,
@@ -1507,6 +2332,13 @@ pub(crate) fn replay_into_scaled<S: PaintScene>(
         has_filter: composition.has_filter,
         pending_filter: None,
         pending_backdrop_filter: None,
+        path_buf: BezPath::with_capacity(64),
+        pattern_depth: 0,
+        gradient_cache: None,
+        pattern_cache: None,
+        retained_bytes: 0,
+        pattern_resource_fingerprint: None,
+        cull_rect,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -1514,6 +2346,7 @@ pub(crate) fn replay_into_scaled<S: PaintScene>(
         missing_images: vis.missing_images,
         text_runs: vis.text_runs,
         opaque: composition.opaque_background
+            && frame_edges_whole
             && !composition.non_source_over
             && !composition.unbalanced
             && composition.depth == 0,
@@ -1528,7 +2361,6 @@ pub(crate) fn replay_to_rgba(
     replay_to_rgba_with(scene_bytes, store, &mut None, Vec::new())
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_PRUNE_FRAMES: u64 = 1;
@@ -1568,66 +2400,6 @@ impl SceneRasterBands {
         self.next_row += rows;
         pixels
     }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-#[derive(Clone, Default)]
-struct PngOutput(std::rc::Rc<RefCell<Vec<u8>>>);
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl std::io::Write for PngOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// PNG filter type 4 (Paeth), the filter the full-frame encoder emits.
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const PNG_FILTER_PAETH: u8 = 4;
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn filter_png_row(previous: &[u8], row: &[u8], filtered: &mut [u8]) {
-    filtered[0] = PNG_FILTER_PAETH;
-    for i in 0..row.len() {
-        // Paeth predicts from the pixel to the left, the one above, and the one above-left.
-        let left = if i >= 4 { i32::from(row[i - 4]) } else { 0 };
-        let above = i32::from(previous[i]);
-        let above_left = if i >= 4 {
-            i32::from(previous[i - 4])
-        } else {
-            0
-        };
-        let estimate = left + above - above_left;
-        let (to_left, to_above, to_above_left) = (
-            (estimate - left).abs(),
-            (estimate - above).abs(),
-            (estimate - above_left).abs(),
-        );
-        let predictor = if to_left <= to_above && to_left <= to_above_left {
-            left
-        } else if to_above <= to_above_left {
-            above
-        } else {
-            above_left
-        };
-        filtered[i + 1] = row[i].wrapping_sub(predictor as u8);
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(kind);
-    crc.update(data);
-    out.extend_from_slice(&crc.finalize().to_be_bytes());
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1689,8 +2461,11 @@ impl StoredPng {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+type PatternCacheValue = (Arc<[u8]>, anyrender::Pattern, usize, usize);
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 enum PngCompressor {
-    Fast(Option<fdeflate::Compressor<PngOutput>>),
+    Fast(Option<Box<crate::paint::png_fast::FastZlibCompressor>>),
     Stored(StoredPng),
 }
 
@@ -1699,7 +2474,7 @@ enum PngCompressor {
 struct ScenePngStream {
     bands: SceneRasterBands,
     compressor: PngCompressor,
-    output: PngOutput,
+    output: Vec<u8>,
     previous: Vec<u8>,
     filtered: Vec<u8>,
     crc: crc32fast::Hasher,
@@ -1743,22 +2518,24 @@ impl ScenePngStream {
     fn compress_band(&mut self) -> Result<(), String> {
         let pixels = self.bands.next_band();
         let stride = usize::from(self.bands.width) * 4;
-        for row in pixels.chunks_exact(stride) {
-            match &mut self.compressor {
-                PngCompressor::Fast(Some(compressor)) => {
-                    filter_png_row(&self.previous, row, &mut self.filtered);
-                    compressor
-                        .write_data(&self.filtered)
-                        .map_err(|e| format!("png encode: {e}"))?;
-                    self.previous.copy_from_slice(row);
+        match &mut self.compressor {
+            PngCompressor::Fast(Some(compressor)) => {
+                let mut prev: &[u8] = &self.previous;
+                for row in pixels.chunks_exact(stride) {
+                    compressor.write_paeth_row(prev, row, &mut self.filtered, &mut self.output);
+                    prev = row;
                 }
-                PngCompressor::Fast(None) => {
-                    return Err("PNG compressor already finished".to_string())
+                if let Some(last) = pixels.chunks_exact(stride).next_back() {
+                    self.previous.copy_from_slice(last);
                 }
-                PngCompressor::Stored(stored) => {
-                    let mut output = self.output.0.borrow_mut();
-                    stored.write(&[0], &mut output);
-                    stored.write(row, &mut output);
+            }
+            PngCompressor::Fast(None) => {
+                return Err("PNG compressor already finished".to_string());
+            }
+            PngCompressor::Stored(stored) => {
+                for row in pixels.chunks_exact(stride) {
+                    stored.write(&[0], &mut self.output);
+                    stored.write(row, &mut self.output);
                 }
             }
         }
@@ -1772,15 +2549,11 @@ impl ScenePngStream {
                 compressor
                     .take()
                     .ok_or("PNG compressor already finished")?
-                    .finish()
-                    .map_err(|e| format!("png finish: {e}"))?;
+                    .finish(&mut self.output);
             }
             PngCompressor::Stored(stored) => {
                 let adler = (stored.adler_b << 16) | stored.adler_a;
-                self.output
-                    .0
-                    .borrow_mut()
-                    .extend_from_slice(&adler.to_be_bytes());
+                self.output.extend_from_slice(&adler.to_be_bytes());
             }
         }
         Ok(())
@@ -1788,7 +2561,7 @@ impl ScenePngStream {
 
     /// The bytes written since the last call, framed by the header and, once, the trailer.
     fn take_output(&mut self) -> Vec<u8> {
-        let mut output = std::mem::take(&mut *self.output.0.borrow_mut());
+        let mut output = std::mem::take(&mut self.output);
         self.crc.update(&output);
         if !self.prefix.is_empty() {
             let mut prefix = std::mem::take(&mut self.prefix);
@@ -1797,7 +2570,7 @@ impl ScenePngStream {
         }
         if self.done {
             output.extend_from_slice(&self.crc.clone().finalize().to_be_bytes());
-            append_png_chunk(&mut output, b"IEND", &[]);
+            crate::paint::png_fast::append_chunk(&mut output, b"IEND", &[]);
         }
         output
     }
@@ -1907,6 +2680,7 @@ pub(crate) struct CachedRenderer {
     w: u32,
     h: u32,
     renderer: anyrender_vello_cpu::VelloCpuImageRenderer,
+    inline_cache: InlineImageCache,
 }
 
 /// The single-pass rasterizer's per-side cap. A frame above it must take the banded path, or the
@@ -1984,7 +2758,8 @@ pub(crate) fn replay_to_rgba_scaled(
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
     let (w, h) = raster_dimensions(&header, scale);
 
-    buffer.clear();
+    // VelloCpuImageRenderer renders with TargetInit::Clear over the full (w, h)
+    // pixmap, so pack() overwrites every pixel; skip clear() to reuse scratch.
     buffer.resize((w as usize) * (h as usize) * 4, 0);
     match slot {
         Some(c) if c.w == w && c.h == h => c.renderer.reset(),
@@ -1998,14 +2773,17 @@ pub(crate) fn replay_to_rgba_scaled(
                 w,
                 h,
                 renderer: VelloCpuImageRenderer::with_image_cache_config(w, h, config),
+                inline_cache: InlineImageCache::default(),
             });
         }
     }
-    let renderer = &mut slot.as_mut().expect("slot filled above").renderer;
+    let cached = slot.as_mut().expect("slot filled above");
+    let renderer = &mut cached.renderer;
+    let inline_cache = &mut cached.inline_cache;
     let mut result: Result<ReplayStats, String> = Ok(ReplayStats::default());
     renderer.render(
         |scene| {
-            result = replay_into_scaled(scene_bytes, store, scene, scale);
+            result = replay_into_with_cache(scene_bytes, store, scene, Some(inline_cache), scale);
         },
         &mut buffer,
     );
@@ -2255,7 +3033,7 @@ impl RetainedFrame {
                 match reused {
                     Some(done) => done,
                     None => {
-                        self.history.clear();
+                        self.history.retain(|s| s.matches(w, h, quality));
                         JpegRowCache::encode(&mut self.buf, w, h, quality, self.opaque, scratch)?
                     }
                 }
@@ -2320,33 +3098,7 @@ impl RetainedFrame {
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[inline]
 fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let (left, tail_left) = left.as_chunks::<64>();
-        let (right, tail_right) = right.as_chunks::<64>();
-        for (a, b) in left.iter().zip(right) {
-            let mut diff = i32x4_splat(0);
-            for offset in [0, 16, 32, 48] {
-                // SAFETY: each load lies within its 64-byte chunk; loads may be unaligned.
-                let (a, b) = unsafe {
-                    (
-                        v128_load(a.as_ptr().add(offset).cast()),
-                        v128_load(b.as_ptr().add(offset).cast()),
-                    )
-                };
-                diff = v128_or(diff, v128_xor(a, b));
-            }
-            if v128_any_true(diff) {
-                return false;
-            }
-        }
-        tail_left == tail_right
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        left == right
-    }
+    same_bytes(left, right)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -2392,14 +3144,16 @@ fn blit_rgba(
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encode_rgba_frame_owned(
     fmt: ImageFormat,
-    mut buffer: Vec<u8>,
+    buffer: &mut [u8],
     w: u32,
     h: u32,
     quality: u8,
+    opaque: bool,
 ) -> Result<Vec<u8>, String> {
     match fmt {
-        ImageFormat::Jpeg => encode_jpeg(&mut buffer, w, h, quality),
-        _ => encode_rgba_frame(fmt, &mut buffer, w, h, quality, &mut Vec::new()),
+        ImageFormat::Jpeg if opaque => encode_jpeg_rgba(buffer, w, h, quality),
+        ImageFormat::Jpeg => encode_jpeg(buffer, w, h, quality),
+        _ => encode_rgba_frame(fmt, buffer, w, h, quality, &mut Vec::new()),
     }
 }
 
@@ -2478,7 +3232,9 @@ impl SceneRasterizer {
         let mut replay = Ok(ReplayStats::default());
         let store = self.store.borrow();
         let render = anyrender_vello_cpu::VelloCpuImageRenderer::new(width.into(), height.into())
-            .prepare(|painter| replay = replay_into_scaled(scene, &store, painter, scale));
+            .prepare(|painter| {
+                replay = replay_into_with_cache(scene, &store, painter, None, scale)
+            });
         *self.last_stats.borrow_mut() = replay?;
         drop(store);
         Ok(SceneRasterBands {
@@ -2657,9 +3413,9 @@ impl SceneRasterizer {
         let raw_len = (stride + 1)
             .checked_mul(usize::from(bands.height))
             .ok_or("PNG scanlines exceed addressable memory")?;
-        let output = PngOutput::default();
+        let mut output = Vec::new();
         let compressor = if stored {
-            output.0.borrow_mut().extend_from_slice(&[0x78, 0x01]);
+            output.extend_from_slice(&[0x78, 0x01]);
             PngCompressor::Stored(StoredPng {
                 remaining: raw_len,
                 block_remaining: 0,
@@ -2667,18 +3423,16 @@ impl SceneRasterizer {
                 adler_b: 0,
             })
         } else {
-            PngCompressor::Fast(Some(
-                fdeflate::Compressor::new(output.clone())
-                    .map_err(|e| format!("png compressor: {e}"))?,
-            ))
+            PngCompressor::Fast(Some(Box::new(
+                crate::paint::png_fast::FastZlibCompressor::new(&mut output),
+            )))
         };
-        let mut prefix = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        let mut ihdr = [0; 13];
-        ihdr[..4].copy_from_slice(&u32::from(bands.width).to_be_bytes());
-        ihdr[4..8].copy_from_slice(&u32::from(bands.height).to_be_bytes());
-        ihdr[8] = 8;
-        ihdr[9] = 6;
-        append_png_chunk(&mut prefix, b"IHDR", &ihdr);
+        let mut prefix = Vec::with_capacity(41);
+        crate::paint::png_fast::write_png_header(
+            &mut prefix,
+            u32::from(bands.width),
+            u32::from(bands.height),
+        );
         prefix.extend_from_slice(&0u32.to_be_bytes());
         prefix.extend_from_slice(b"IDAT");
         let mut crc = crc32fast::Hasher::new();
@@ -2729,9 +3483,18 @@ impl SceneRasterizer {
     )]
     pub fn reset_resources(&self) {
         let mut store = self.store.borrow_mut();
-        let scale = store.decode_scale;
-        *store = ResourceStore::default();
-        store.decode_scale = scale;
+        let asset_fonts = std::mem::take(&mut store.asset_fonts);
+        *store = ResourceStore {
+            asset_fonts,
+            decode_scale: store.decode_scale,
+            ..ResourceStore::default()
+        };
+        drop(store);
+        let mut renderer = self.renderer.borrow_mut();
+        if let Some(cached) = renderer.as_mut() {
+            cached.inline_cache.clear();
+            cached.renderer.clear_image_cache();
+        }
     }
 
     /// Engine-store image keys awaiting putImageBytes, as decimal
@@ -2761,11 +3524,7 @@ impl SceneRasterizer {
             return 0;
         };
         let mut store = self.store.borrow_mut();
-        let removed = store.pending_images.remove(&parsed).is_some();
-        if store.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-            store.broken_images.clear();
-        }
-        store.broken_images.insert(parsed);
+        let removed = store.abandon_image_key(parsed);
         drop(store);
         u32::from(removed)
     }
@@ -2808,7 +3567,7 @@ impl SceneRasterizer {
     /// Register a fetched font asset file (post-fetch bytes; woff2
     /// is decompressed here). `path` matches pending asset-refs —
     /// see ResourceStore::put_font_asset for why path, not hash.
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host"))]
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     #[cfg_attr(
         feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "putFontAsset")
@@ -2910,7 +3669,7 @@ impl SceneRasterizer {
                 return Err("encoded size limit requires PNG or JPEG".to_string());
             }
             let store = self.store.borrow();
-            let (buffer, w, h, stats) = {
+            let (mut buffer, w, h, stats) = {
                 let _sp = tracing::info_span!("wasm.rasterize.replay").entered();
                 let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
                 replay_to_rgba_scaled(
@@ -2940,9 +3699,7 @@ impl SceneRasterizer {
                                 dirty = Some(changed_rows(&f.buf, &buffer, w));
                             }
                             let prev = std::mem::replace(&mut f.buf, buffer);
-                            if matches!(fmt, ImageFormat::Jpeg) {
-                                *self.scratch.borrow_mut() = prev;
-                            }
+                            *self.scratch.borrow_mut() = prev;
                             f.w = w;
                             f.h = h;
                             f.scale = self.scale_factor();
@@ -2989,7 +3746,11 @@ impl SceneRasterizer {
                         }
                     }
                     let _sp = tracing::info_span!("wasm.rasterize.encode", format).entered();
-                    let bytes = encode_rgba_frame_owned(fmt, buffer, w, h, quality)?;
+                    let bytes =
+                        encode_rgba_frame_owned(fmt, &mut buffer, w, h, quality, stats.opaque)?;
+                    if (w as usize) * (h as usize) <= MAX_RETAINED_PIXELS {
+                        *self.scratch.borrow_mut() = buffer;
+                    }
                     match encoded_limit {
                         Some(limit) if bytes.len() > limit => {
                             Err(encoded_limit_error(w as u16, h as u16, bytes.len(), limit))
@@ -3481,7 +4242,7 @@ mod tests {
             scene.draw_glyphs(
                 font,
                 16.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -3580,15 +4341,16 @@ mod tests {
         quality: u8,
     ) -> Vec<u8> {
         let store = raster.store.borrow();
-        let (buffer, width, height, _) =
+        let (mut buffer, width, height, stats) =
             replay_to_rgba_with(scene, &store, &mut None, Vec::new()).unwrap();
         drop(store);
         encode_rgba_frame_owned(
             crate::paint::screenshot::ImageFormat::from_str(format),
-            buffer,
+            &mut buffer,
             width,
             height,
             quality,
+            stats.opaque,
         )
         .unwrap()
     }
@@ -3656,7 +4418,7 @@ mod tests {
             scene.draw_glyphs(
                 &font,
                 30.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 kurbo::Vec2::ZERO,
                 peniko::Fill::NonZero,
@@ -3746,7 +4508,7 @@ mod tests {
         scene.draw_glyphs(
             &font,
             30.0,
-            true,
+            GlyphPixelSnap::Hinted,
             &[],
             kurbo::Vec2::ZERO,
             peniko::Fill::NonZero,
@@ -4027,7 +4789,7 @@ mod tests {
             rec.draw_glyphs(
                 &font,
                 16.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -4280,6 +5042,46 @@ mod tests {
             assert!(!plain.is_empty(), "{fmt}: rasterize produced bytes");
             assert_eq!(retained, plain, "{fmt}: retaining changed the output");
         }
+    }
+
+    #[test]
+    fn asset_font_cache_isolates_page_urls_across_reset() {
+        let font = test_font();
+        let make_ref_batch = |hash: u64, path: &str| {
+            let name = path.as_bytes();
+            let mut batch = Vec::new();
+            batch.extend_from_slice(&1u32.to_le_bytes());
+            batch.push(RBI_RESOURCE_KIND_FONT_DATA);
+            batch.extend_from_slice(&hash.to_le_bytes());
+            batch.extend_from_slice(&((name.len() + 5) as u32).to_le_bytes());
+            batch.push(FONT_DATA_REF_ASSET);
+            batch.extend_from_slice(&0u32.to_le_bytes());
+            batch.extend_from_slice(name);
+            batch
+        };
+
+        let raster = SceneRasterizer::new();
+        let static_path = "/fonts/NotoSans-Regular.ttf";
+        let page_url = "https://cdn.example/shared.woff2";
+        assert_eq!(raster.put_font_asset(static_path, font.data.data()), 1);
+        assert_eq!(raster.put_font_asset(page_url, font.data.data()), 1);
+        raster.reset_resources();
+
+        // Static engine font asset survives reset_resources and resolves immediately.
+        let static_hash = font_data_key(0x1111_2222_3333_4444, 0);
+        assert_eq!(
+            raster.put_resources(&make_ref_batch(static_hash, static_path)),
+            1
+        );
+        assert_eq!(raster.pending_font_assets(), "[]");
+
+        // Page-controlled URL does not survive reset_resources and remains pending.
+        let page_hash = font_data_key(0x5555_6666_7777_8888, 0);
+        assert_eq!(
+            raster.put_resources(&make_ref_batch(page_hash, page_url)),
+            0
+        );
+        assert!(raster.pending_font_assets().contains(page_url));
     }
 
     fn block_scene(x: f64, y: f64) -> Vec<u8> {
@@ -4786,6 +5588,149 @@ mod tests {
         assert_buffers_close(&buf, &direct, 0.001);
     }
 
+    #[test]
+    fn a_skewed_tall_rect_path_keeps_its_path() {
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        let mut path = kurbo::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((100.0, 0.0));
+        path.line_to((100.0, 100_000.0));
+        path.line_to((0.0, 100_000.0));
+        path.close_path();
+        rec.fill(
+            Fill::NonZero,
+            Affine::new([1.0, 0.0, 0.0002, 0.001, 0.0, 0.0]),
+            Color::WHITE,
+            None,
+            &path,
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, h, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        assert_eq!((w, h), (W, H));
+        let alpha = |x: usize, y: usize| buf[(y * W as usize + x) * 4 + 3];
+        assert_eq!(
+            alpha(5, 90),
+            0,
+            "pixel (5, 90) outside the skewed rect filled"
+        );
+        assert!(
+            alpha(50, 50) > 0,
+            "pixel (50, 50) inside the skewed rect empty"
+        );
+    }
+
+    fn assert_scene_meta_matches_scan(build: impl FnOnce(&mut RecordingScene)) {
+        use crate::paint::scene_record::{
+            SCENE_FLAG_HAS_FILTER, SCENE_FLAG_HAS_NON_SOURCE_OVER, SCENE_FLAG_OPAQUE_BG,
+            SCENE_FLAG_UNBALANCED,
+        };
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        build(&mut rec);
+        let framed = rec.finish_framed();
+        let header = scene_decode::parse_header(&framed).expect("header");
+        let flags = scene_decode::peek_scene_meta(&framed, &header).expect("scene meta");
+        let scan = scan_layer_composition(&framed, (W, H));
+        assert_eq!(
+            flags & SCENE_FLAG_HAS_FILTER != 0,
+            scan.has_filter,
+            "has_filter"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_HAS_NON_SOURCE_OVER != 0,
+            scan.non_source_over,
+            "non_source_over"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_OPAQUE_BG != 0,
+            scan.opaque_background,
+            "opaque_background"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_UNBALANCED != 0,
+            scan.unbalanced,
+            "unbalanced"
+        );
+    }
+
+    #[test]
+    fn scene_meta_flags_match_the_layer_composition_scan() {
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            let filter = anyrender::Filter::linear_list(
+                [anyrender::filters::FilterEffect::blur(2.0)],
+                Rect::new(0.0, 0.0, W as f64, H as f64),
+            );
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+                1.0,
+                Affine::IDENTITY,
+                &clip,
+                Some(Arc::new(filter)),
+                None,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+                1.0,
+                Affine::IDENTITY,
+                &clip,
+                None,
+                None,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::BLACK,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &clip);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::BLACK,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(0.0, 0.0, W as f64, H as f64),
+                AntiAliasing::Enabled,
+            );
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            scene.pop_layer();
+        });
+    }
+
     fn translucent_overlaps_in_fractional_clip<S: PaintScene>(scene: &mut S, base: Affine) {
         scene.fill(
             Fill::NonZero,
@@ -4983,7 +5928,7 @@ mod tests {
         let mut rec = RecordingScene::for_replay();
         rec.set_viewport(W, H, 0, 0);
         mask_in_one_of_two_path_clips(&mut rec, Affine::IDENTITY);
-        let scan = scan_layer_composition(&rec.finish_framed(), (W, H), 1.0);
+        let scan = scan_layer_composition(&rec.finish_framed(), (W, H));
         assert_eq!(scan.clip_needs_layer, vec![true, false]);
 
         let worst = replay_diff_from_clip_layers(
@@ -5085,7 +6030,7 @@ mod tests {
         scene.draw_glyphs(
             font,
             48.0,
-            true,
+            GlyphPixelSnap::Hinted,
             &[],
             Vec2::ZERO,
             Fill::NonZero,
@@ -5463,27 +6408,34 @@ mod tests {
 
     #[test]
     fn whole_pixel_rect_detection_follows_the_device_scale() {
-        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
-            vec![
-                DecodedPathEl::Move { x: x0, y: y0 },
-                DecodedPathEl::Line { x: x1, y: y0 },
-                DecodedPathEl::Line { x: x1, y: y1 },
-                DecodedPathEl::Line { x: x0, y: y1 },
-                DecodedPathEl::Close,
-            ]
-        };
         let id = DecodedTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let base = Affine::scale(1.5);
-        assert!(is_whole_pixel_rect(
+        assert!(is_whole_pixel_rect_coords(
             base,
             id,
-            &rect(20.0, 20.0, 100.0, 80.0)
+            [20.0, 20.0, 100.0, 80.0]
         ));
-        assert!(!is_whole_pixel_rect(
+        assert!(!is_whole_pixel_rect_coords(
             base,
             id,
-            &rect(21.0, 20.0, 100.0, 80.0)
+            [21.0, 20.0, 100.0, 80.0]
         ));
+    }
+
+    #[test]
+    fn a_fractional_frame_edge_is_not_reported_opaque() {
+        let opaque_at = |w: u32, scale: f64| {
+            let mut raster = None;
+            let scene = solid_scene(w, 100, Color::WHITE);
+            let store = ResourceStore::default();
+            let (_, _, _, stats) =
+                replay_to_rgba_scaled(&scene, &store, &mut raster, Vec::new(), scale).unwrap();
+            stats.opaque
+        };
+        assert!(opaque_at(101, 1.0));
+        assert!(opaque_at(101, 2.0));
+        assert!(opaque_at(100, 1.5));
+        assert!(!opaque_at(101, 1.5));
     }
 
     #[test]
@@ -5993,15 +6945,23 @@ mod tests {
     }
 
     fn inline_scene(entries: &[(u64, u32, u32, &[u8])]) -> Vec<u8> {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(hash, w, h, bytes)| (*hash, *w, *h, 1, *bytes))
+            .collect();
+        inline_scene_entries(&entries)
+    }
+
+    fn inline_scene_entries(entries: &[(u64, u32, u32, u8, &[u8])]) -> Vec<u8> {
         let (mut scene, _) = record_scene(None, None);
         let offset = (scene.len() as u32).to_le_bytes();
         scene[28..32].copy_from_slice(&offset);
         scene.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (hash, w, h, bytes) in entries {
+        for (hash, w, h, format, bytes) in entries {
             scene.extend_from_slice(&hash.to_le_bytes());
             scene.extend_from_slice(&w.to_le_bytes());
             scene.extend_from_slice(&h.to_le_bytes());
-            scene.extend_from_slice(&[0, 1, 0, 0]);
+            scene.extend_from_slice(&[0, *format, 0, 0]);
             scene.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             scene.extend_from_slice(bytes);
         }
@@ -6010,20 +6970,24 @@ mod tests {
 
     fn inline_totals(scene: &[u8]) -> (Vec<u64>, usize) {
         let header = crate::paint::scene_decode::parse_header(scene).unwrap();
-        let mut res = crate::paint::scene_decode::parse_resources(scene, &header).unwrap();
+        let res = crate::paint::scene_decode::parse_resources_borrowed(scene, &header).unwrap();
         let store = ResourceStore::default();
-        let ctx = ReplayContext::new(&store, &mut res);
+        let ctx = ReplayContext::new(&store, &res, None);
         let mut keys: Vec<u64> = ctx.inline_images.keys().copied().collect();
         let images = &ctx.inline_images;
         let total: usize = images.values().map(|i| i.data.data().len()).sum();
         drop(ctx);
         keys.sort_unstable();
-        let tty = crate::tty::grid::inline_images(scene);
-        let mut tty_keys: Vec<u64> = tty.keys().copied().collect();
-        tty_keys.sort_unstable();
-        assert_eq!(keys, tty_keys);
-        let tty_total: usize = tty.values().map(|i| i.rgba.data().len()).sum();
-        assert_eq!(total, tty_total);
+        // The renderer-core slice omits kitesurf-core's tty module.
+        #[cfg(not(feature = "scene-rasterizer-wasm"))]
+        {
+            let tty = crate::tty::grid::inline_images(scene);
+            let mut tty_keys: Vec<u64> = tty.keys().copied().collect();
+            tty_keys.sort_unstable();
+            assert_eq!(keys, tty_keys);
+            let tty_total: usize = tty.values().map(|i| i.rgba.data().len()).sum();
+            assert_eq!(total, tty_total);
+        }
         (keys, total)
     }
 
@@ -6068,6 +7032,317 @@ mod tests {
             frac,
             max_diff_frac,
             diff
+        );
+    }
+
+    #[test]
+    fn glyph_mask_cache_is_deterministic_across_frames_and_fallbacks() {
+        let font = test_font();
+        let draw_run = |scene: &mut anyrender_vello_cpu::VelloCpuScenePainter,
+                        transform: Affine,
+                        color: Color| {
+            let glyphs = [
+                AnyGlyph {
+                    id: 0x2C,
+                    x: 8.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x03,
+                    x: 24.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2C,
+                    x: 36.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2D,
+                    x: 60.0,
+                    y: 40.0,
+                },
+                // Straddles right edge and fully offscreen glyph.
+                AnyGlyph {
+                    id: 0x2C,
+                    x: (W as f32) - 4.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2D,
+                    x: (W as f32) + 80.0,
+                    y: 40.0,
+                },
+            ];
+            scene.draw_glyphs(
+                &font,
+                28.0,
+                GlyphPixelSnap::Hinted,
+                &[],
+                Vec2::ZERO,
+                Fill::NonZero,
+                color,
+                1.0,
+                transform,
+                None,
+                glyphs.iter().copied(),
+                AntiAliasing::Enabled,
+            );
+        };
+        let mut renderer = VelloCpuImageRenderer::new(W, H);
+        let mut frame1 = vec![0u8; (W as usize) * (H as usize) * 4];
+        let mut frame2 = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.render(
+            |s| draw_run(s, Affine::IDENTITY, Color::from_rgba8(10, 20, 30, 255)),
+            &mut frame1,
+        );
+        renderer.reset();
+        renderer.render(
+            |s| draw_run(s, Affine::IDENTITY, Color::from_rgba8(10, 20, 30, 255)),
+            &mut frame2,
+        );
+        assert_eq!(
+            frame1, frame2,
+            "warm glyph mask cache must match cold frame bit-for-bit"
+        );
+        assert!(
+            frame1.chunks_exact(4).any(|px| px[3] > 0),
+            "glyphs must produce ink"
+        );
+
+        // Differential check: non-uniform scale bypasses GlyphMaskCache and uses
+        // glifo directly; pixels must match the cached upright render closely.
+        let mut uncached = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.reset();
+        renderer.render(
+            |s| {
+                draw_run(
+                    s,
+                    Affine::scale_non_uniform(1.0, 1.00001),
+                    Color::from_rgba8(10, 20, 30, 255),
+                )
+            },
+            &mut uncached,
+        );
+        assert_buffers_close(&frame1, &uncached, 0.001);
+
+        // Negative control: rotated run bypasses cache and renders ink without
+        // affecting cached upright glyphs.
+        let mut rotated = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.reset();
+        renderer.render(
+            |s| draw_run(s, Affine::rotate(0.25), Color::from_rgba8(200, 30, 40, 255)),
+            &mut rotated,
+        );
+        assert!(
+            rotated.chunks_exact(4).any(|px| px[0] > 100),
+            "rotated fallback must render"
+        );
+    }
+
+    fn oversized_pattern_with_red_corner() -> anyrender::Pattern {
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        anyrender::Pattern::new(tile_scene, tile)
+    }
+
+    #[test]
+    fn oversized_pattern_fallback_replays_each_tile_at_its_offset() {
+        let pattern = oversized_pattern_with_red_corner();
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(3200, 100, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &pattern,
+            None,
+            &Rect::new(0.0, 0.0, 3200.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, _, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        let is_red = |x: usize, y: usize| {
+            let i = (y * w as usize + x) * 4;
+            buf[i..i + 4] == [255, 0, 0, 255]
+        };
+        assert!(is_red(50, 50), "first tile missing");
+        assert!(is_red(3050, 50), "second tile missing");
+        assert!(!is_red(1500, 50), "gap between tiles painted");
+    }
+
+    #[test]
+    fn oversized_pattern_fallback_replays_under_element_transform() {
+        let pattern = oversized_pattern_with_red_corner();
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(200, 200, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::scale(2.0),
+            &pattern,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, _, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        let is_red = |x: usize, y: usize| {
+            let i = (y * w as usize + x) * 4;
+            buf[i..i + 4] == [255, 0, 0, 255]
+        };
+        assert!(is_red(10, 10), "top-left of scaled pattern missing");
+        assert!(is_red(190, 190), "scaled pattern content not transformed");
+    }
+
+    #[test]
+    fn nested_oversized_pattern_tiles_share_one_fallback_budget() {
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
+        let aa = AntiAliasing::Enabled;
+        let mut leaf = anyrender::recording::Scene::new();
+        leaf.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &area,
+            aa,
+        );
+        let inner = anyrender::Pattern::new(leaf, tile);
+        let mut middle = anyrender::recording::Scene::new();
+        middle.fill(Fill::NonZero, Affine::IDENTITY, &inner, None, &area, aa);
+        let outer = anyrender::Pattern::new(middle, tile);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(64, 64, 0, 0);
+        rec.fill(Fill::NonZero, Affine::IDENTITY, &outer, None, &area, aa);
+        let scene = rec.finish_framed();
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &ResourceStore::default(), &mut target).unwrap();
+        let fills = target.fill_count();
+        assert!(
+            fills > 0 && fills <= MAX_PATTERN_FALLBACK_TILES as u32,
+            "nested pattern replay drew {fills} tiles, expected at most \
+             {MAX_PATTERN_FALLBACK_TILES}"
+        );
+    }
+
+    #[test]
+    fn oversized_pattern_glyph_fallback_shares_tile_budget() {
+        let font = test_font();
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let aa = AntiAliasing::Enabled;
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &tile,
+            aa,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, tile);
+        let glyphs = [
+            AnyGlyph {
+                id: 40,
+                x: 0.0,
+                y: 0.0,
+            },
+            AnyGlyph {
+                id: 40,
+                x: 30_000.0,
+                y: 30_000.0,
+            },
+        ];
+        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(40_000, 40_000, 0, 0);
+        rec.draw_glyphs(
+            &font,
+            16.0,
+            GlyphPixelSnap::Hinted,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            &pattern,
+            1.0,
+            Affine::IDENTITY,
+            None,
+            glyphs.iter().copied(),
+            aa,
+        );
+        rec.fill(Fill::NonZero, Affine::IDENTITY, &pattern, None, &area, aa);
+        let fonts = rec.drain_font_bytes();
+        let scene = rec.finish_framed();
+        let mut store = ResourceStore::default();
+        store.insert_font(fonts[0].0, font);
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &store, &mut target).unwrap();
+        let fills = target.fill_count();
+        assert_eq!(
+            fills, MAX_PATTERN_FALLBACK_TILES as u32,
+            "glyph and fill fallbacks must share one {MAX_PATTERN_FALLBACK_TILES}-tile budget"
+        );
+    }
+
+    #[test]
+    fn oversized_pattern_glyph_fallback_culls_to_viewport() {
+        let font = test_font();
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &tile,
+            AntiAliasing::Enabled,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, tile);
+        let glyphs = [
+            AnyGlyph {
+                id: 40,
+                x: 0.0,
+                y: 0.0,
+            },
+            AnyGlyph {
+                id: 40,
+                x: 30_000.0,
+                y: 30_000.0,
+            },
+        ];
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(64, 64, 0, 0);
+        rec.draw_glyphs(
+            &font,
+            16.0,
+            GlyphPixelSnap::Hinted,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            &pattern,
+            1.0,
+            Affine::translate((100_000.0, 100_000.0)),
+            None,
+            glyphs.iter().copied(),
+            AntiAliasing::Enabled,
+        );
+        let fonts = rec.drain_font_bytes();
+        let scene = rec.finish_framed();
+        let mut store = ResourceStore::default();
+        store.insert_font(fonts[0].0, font);
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &store, &mut target).unwrap();
+        assert_eq!(
+            target.fill_count(),
+            0,
+            "glyph pattern tiles outside the viewport must be culled"
         );
     }
 }

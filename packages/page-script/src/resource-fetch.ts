@@ -10,6 +10,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
+import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -18,7 +19,7 @@ import {
   classForImageHints,
   classForKind,
 } from "./fetch-slots.ts";
-import { NativePromise } from "./native-scheduling.ts";
+import { NativePromise, nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
 import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
@@ -35,6 +36,7 @@ import {
 } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import { extractMimeType } from "./mime-type.ts";
 import {
   fontDeferActive,
   fontDemandFired,
@@ -159,6 +161,28 @@ let resourceSettleWaiters: Array<() => void> = [];
 export function nextResourceSettle(): Promise<void> {
   return new NativePromise<void>((resolve) => {
     resourceSettleWaiters.push(resolve);
+  });
+}
+
+function settleResourceWaiters(): void {
+  const settledWaiters = resourceSettleWaiters;
+  resourceSettleWaiters = [];
+  for (const resolveWaiter of settledWaiters) resolveWaiter();
+}
+
+export function waitForResourceSettleOrTimeout(timeoutMs: number): Promise<void> {
+  return new NativePromise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      nativeClearTimeout(timer);
+      const idx = resourceSettleWaiters.indexOf(finish);
+      if (idx >= 0) resourceSettleWaiters.splice(idx, 1);
+      resolve();
+    };
+    resourceSettleWaiters.push(finish);
+    const timer = nativeSetTimeout(finish, timeoutMs);
   });
 }
 
@@ -459,7 +483,11 @@ function iframeDocumentHint(url: string): { lazy: boolean; crossOrigin: boolean 
 }
 
 async function acquireFetchSlot(url: string, kind: string): Promise<void> {
-  await NativePromise.resolve();
+  // Image fetches already yielded one microtask in settleImageFetchBeforeOpen (HTML §4.8.4.3.5);
+  // other kinds yield once here so same-turn sibling mutations settle before slot admission.
+  if (kind !== "Image") {
+    await NativePromise.resolve();
+  }
   let resourceClass = classForKind(kind);
   if (kind === "Image") {
     const hints = collectImageHints(url);
@@ -619,8 +647,10 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
       fetchPhaseStats.errors++;
       return { ok: false };
     }
+    // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
+    // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
-      responseHeaderGet(response, "x-kitesurf-cors") === "clean"
+      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
@@ -650,6 +680,13 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
   } finally {
     release();
   }
+}
+
+// A classic script element decodes with its response MIME type's charset parameter, defaulting to
+// UTF-8. Module and worker sources stay on UTF-8, so they keep fetchInsertedScript's decode.
+export function decodeClassicScriptSource(bytes: Uint8Array, contentType: string | null): string {
+  const encoding = encodingFromContentType(extractMimeType(contentType)) ?? "utf-8";
+  return new TextDecoder(encoding).decode(bytes);
 }
 
 export async function fetchInsertedScript(
@@ -970,11 +1007,27 @@ export async function fetchResource(
     if (kind === "Font") removeFontInflight(url);
     if (kind === "Image") removeImageInflight(url);
     fetchSlots.poke();
-    const settledWaiters = resourceSettleWaiters;
-    resourceSettleWaiters = [];
-    for (const resolveWaiter of settledWaiters) resolveWaiter();
+    settleResourceWaiters();
   }
   return fetched;
+}
+
+/**
+ * Fetches a text subresource through the same trusted path as images and stylesheets.
+ * Returns null when the fetch fails or the response is not readable.
+ */
+export async function fetchTextResource(url: string, kind: string): Promise<string | null> {
+  addInflight(url);
+  try {
+    const result = await doRealFetch(url, kind);
+    return result.ok ? new TextDecoder("utf-8").decode(result.bytes) : null;
+  } catch {
+    return null;
+  } finally {
+    removeInflight(url);
+    fetchSlots.poke();
+    settleResourceWaiters();
+  }
 }
 
 export function installResourceFetchBridge(): void {

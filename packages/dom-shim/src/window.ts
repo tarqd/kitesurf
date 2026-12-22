@@ -48,6 +48,8 @@ import {
   removeListener,
   dispatchOnKey,
   dispatchTrustedOnKey,
+  callbackRealmOf,
+  tagCallbackRealm,
 } from "./events/dispatch.js";
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
@@ -371,13 +373,16 @@ function buildWindow(document: DocumentImpl) {
     state: unknown;
     scrollX: number;
     scrollY: number;
-    scrollRestoration: "auto" | "manual";
   };
 
   const historyStack: HistoryEntry[] = [
-    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0, scrollRestoration: "auto" },
+    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0 },
   ];
   let historyIndex = 0;
+  // scrollRestoration belongs to the History object, not to an entry, so traversing between
+  // same-document entries must not change it.
+  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
+  let scrollRestoration: "auto" | "manual" = "auto";
 
   const resolveHistoryUrl = (
     rawUrl: string | null | undefined,
@@ -436,14 +441,13 @@ function buildWindow(document: DocumentImpl) {
       return historyStack.length;
     },
     get scrollRestoration(): "auto" | "manual" {
-      return historyStack[historyIndex]?.scrollRestoration ?? "auto";
+      return scrollRestoration;
     },
     set scrollRestoration(value: unknown) {
       // Enum setter: ignore values outside "auto" | "manual".
       // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
       if (value !== "auto" && value !== "manual") return;
-      const entry = historyStack[historyIndex];
-      if (entry) entry.scrollRestoration = value;
+      scrollRestoration = value;
     },
     pushState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "pushState");
@@ -458,7 +462,6 @@ function buildWindow(document: DocumentImpl) {
         state: state ?? null,
         scrollX: 0,
         scrollY: 0,
-        scrollRestoration: current?.scrollRestoration ?? "auto",
       });
       historyIndex = historyStack.length - 1;
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
@@ -471,7 +474,6 @@ function buildWindow(document: DocumentImpl) {
         state: state ?? null,
         scrollX: current?.scrollX ?? 0,
         scrollY: current?.scrollY ?? 0,
-        scrollRestoration: current?.scrollRestoration ?? "auto",
       };
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
@@ -493,7 +495,7 @@ function buildWindow(document: DocumentImpl) {
       if (setCurrentUrl) {
         setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
       }
-      if (nextEntry && nextEntry.scrollRestoration !== "manual") {
+      if (nextEntry && scrollRestoration !== "manual") {
         windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
       }
       const stateForPopstate = nextEntry?.state ?? null;
@@ -1042,9 +1044,20 @@ function buildWindow(document: DocumentImpl) {
           if (result === true) event.preventDefault();
           return result;
         }
-        return fn.call(this, event);
+        const result = fn.call(this, event);
+        // HTML's event handler processing algorithm coerces an
+        // OnBeforeUnloadEventHandler's return value to a string while
+        // `window.event` still names the event, so a `toString()` sees it.
+        if (eventType === "beforeunload" && result !== null && result !== undefined) {
+          return String(result);
+        }
+        return result;
       };
       winHandlerSlots.set(eventType, { fn: value, wrapper });
+      // The wrapper runs in this realm, but the handler body's realm decides which
+      // window.event its code sees and where a throw is reported.
+      const realm = callbackRealmOf(value);
+      if (realm) tagCallbackRealm(wrapper, realm);
       windowObj.addEventListener(eventType, wrapper, false);
     }, "set " + propName);
     Object.defineProperty(windowObj, propName, {
@@ -1468,20 +1481,66 @@ interface NamedProperties {
   // The object's prototype. A member the prototype chain already has wins, so a named property
   // never shadows one: `Reflect.has(props.parent, name)` skips ids like `toString`.
   readonly parent: object;
-  // One getter per installed name, for identity checks when a name loses its last owner.
-  readonly getters: Map<string, () => unknown>;
+  // Count of installed named properties; lets detached mutations skip scans when zero.
+  count: number;
 }
 
+const origHasOwnProperty = Object.prototype.hasOwnProperty;
+// Captured at module load before installNativeToString patches Function.prototype.toString.
+const origFnToString = Function.prototype.toString;
+let namedGetterSource: string | null = null;
+let namedSetterSource: string | null = null;
+
+// Reused across Object.defineProperty calls so large documents avoid one descriptor object per id.
+const NAMED_PROP_DESC: PropertyDescriptor = {
+  configurable: true,
+  // Chrome keeps named properties off the global's own keys, and every enumeration here
+  // already skips them; enumerating this object would only add ids to a for-in over the
+  // global.
+  enumerable: false,
+  get: undefined,
+  set: undefined,
+};
+
 let namedProperties: NamedProperties | null = null;
+
+function isOwnedNamedAccessor(desc: PropertyDescriptor | undefined): boolean {
+  if (
+    desc === undefined ||
+    typeof desc.get !== "function" ||
+    typeof desc.set !== "function" ||
+    namedGetterSource === null ||
+    namedSetterSource === null
+  ) {
+    return false;
+  }
+  try {
+    return (
+      origFnToString.call(desc.get) === namedGetterSource &&
+      origFnToString.call(desc.set) === namedSetterSource
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The named properties object on the global's prototype chain, once installed. */
+export function namedPropertiesObject(): object | null {
+  return namedProperties?.object ?? null;
+}
 
 export function installNamedPropertiesObject(): void {
   const installed = namedProperties;
   if (installed !== null && Object.getPrototypeOf(ksGlobal) === installed.object) {
     // A second document in one isolate keeps the object but none of the old document's names. A
-    // name the page made undeletable keeps its getters entry, so a later forget retries it.
-    for (const name of [...installed.getters.keys()]) {
-      if (Reflect.deleteProperty(installed.object, name)) installed.getters.delete(name);
+    // name the page made undeletable stays on the object, so a later forget retries it.
+    let remaining = 0;
+    for (const name of Object.getOwnPropertyNames(installed.object)) {
+      const desc = Object.getOwnPropertyDescriptor(installed.object, name);
+      if (!isOwnedNamedAccessor(desc)) continue;
+      if (!Reflect.deleteProperty(installed.object, name)) remaining += 1;
     }
+    installed.count = remaining;
     return;
   }
   const parent = Object.getPrototypeOf(ksGlobal);
@@ -1491,17 +1550,12 @@ export function installNamedPropertiesObject(): void {
   } catch {
     // A browser worker's global has an immutable prototype, so the accessors go on its existing
     // parent (the scope's prototype). Still an ordinary object, and lookup, strict unresolvable
-    // assignment, shadowing and delete behave as with the inserted object. `getters.has` runs
-    // before `Reflect.has(parent, ...)`, so an installed name is not mistaken for a native one.
-    namedProperties = { object: parent, parent, getters: new Map() };
+    // assignment, shadowing and delete behave as with the inserted object. The own-name check
+    // runs before `Reflect.has(parent, ...)`, so an installed name is not taken for a native one.
+    namedProperties = { object: parent, parent, count: 0 };
     return;
   }
-  namedProperties = { object, parent, getters: new Map() };
-}
-
-// Same names the eager registry stamped: no numeric, underscore, or dollar prefixes.
-function isBareNamedProperty(name: string): boolean {
-  return name.length > 0 && !/^[0-9_$]/.test(name);
+  namedProperties = { object, parent, count: 0 };
 }
 
 // The wasm id map answers the connected light-tree element that carries an id: shadow-tree ids
@@ -1515,43 +1569,71 @@ function hasDocumentOwner(name: string): boolean {
 }
 
 // The getter resolves through the live id map at read time, so a duplicate id answers the
-// connected owner the map reports.
-function installNamedGlobal(name: string): void {
+// connected owner the map reports. An assignment makes a real global that shadows the named
+// property, as Chrome's writable named property does, and the accessor stays so deleting that
+// global exposes it again; a getter-only accessor would throw TypeError in strict code.
+type NamedAccessors = [get: () => unknown, set: (value: unknown) => void];
+
+// Array elements get no inferred name, so the bundle's keepNames helper leaves them alone: an
+// own `name` property would put each function in dictionary mode, about 130 bytes apiece.
+function namedAccessors(name: string): NamedAccessors {
+  return [
+    () => namedGlobalValue(name),
+    function (this: unknown, value: unknown): void {
+      const receiver = typeof this === "object" && this !== null ? this : ksGlobal;
+      try {
+        Reflect.defineProperty(receiver, name, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+    },
+  ];
+}
+
+// A document can carry tens of thousands of ids, so the accessors print as native through
+// their shared source instead of one native-name record per function.
+let namedAccessorSourcesMarked = false;
+
+function markNamedAccessorSources([getter, setter]: NamedAccessors): void {
+  if (namedAccessorSourcesMarked) return;
+  const mark = getInternalState().markNativeSource;
+  if (!mark) return;
+  mark(getter);
+  mark(setter);
+  namedAccessorSourcesMarked = true;
+}
+
+function installNamedGlobal(name: string, parentKeys?: ReadonlySet<string>): void {
   const props = namedProperties;
-  if (props === null || props.getters.has(name)) return;
-  if (!isBareNamedProperty(name) || Reflect.has(props.parent, name)) return;
-  const getter = () => namedGlobalValue(name);
-  // An assignment makes a real global that shadows the named property, as Chrome's writable
-  // named property does, and the accessor stays so deleting that global exposes it again. A
-  // getter-only accessor would instead throw TypeError in strict code and drop the value in
-  // sloppy code.
-  const setter = function (this: unknown, value: unknown): void {
-    const receiver = typeof this === "object" && this !== null ? this : ksGlobal;
+  if (props === null || name.length === 0 || origHasOwnProperty.call(props.object, name)) {
+    return;
+  }
+  if (parentKeys ? parentKeys.has(name) : Reflect.has(props.parent, name)) return;
+  const accessors = namedAccessors(name);
+  markNamedAccessorSources(accessors);
+  const [getter, setter] = accessors;
+  if (namedGetterSource === null) {
     try {
-      Reflect.defineProperty(receiver, name, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      namedGetterSource = origFnToString.call(getter);
+      namedSetterSource = origFnToString.call(setter);
     } catch {}
-  };
+  }
+  NAMED_PROP_DESC.get = getter;
+  NAMED_PROP_DESC.set = setter;
   try {
-    Object.defineProperty(props.object, name, {
-      configurable: true,
-      // Chrome keeps named properties off the global's own keys, and every enumeration here
-      // already skips them; enumerating this object would only add ids to a for-in over the
-      // global.
-      enumerable: false,
-      get: getter,
-      set: setter,
-    });
+    Object.defineProperty(props.object, name, NAMED_PROP_DESC);
   } catch {
     // A page can freeze the named properties object or keep a non-configurable same-name
     // property on it. The mutation that asked for the name still applies without it.
     return;
+  } finally {
+    NAMED_PROP_DESC.get = undefined;
+    NAMED_PROP_DESC.set = undefined;
   }
-  props.getters.set(name, getter);
+  props.count += 1;
 }
 
 // An id installs a name only while the id map holds it, so a shadow-tree or template id never
@@ -1563,18 +1645,16 @@ function installOwnedNamedGlobal(name: string): void {
 // A name keeps its accessor while any connected element carries that id.
 function forgetNamedGlobal(name: string): void {
   const props = namedProperties;
-  if (props === null) return;
-  const getter = props.getters.get(name);
-  if (getter === undefined) return;
-  if (hasDocumentOwner(name)) return;
+  if (props === null || props.count === 0) return;
   const desc = Object.getOwnPropertyDescriptor(props.object, name);
+  if (desc === undefined) return;
+  if (hasDocumentOwner(name)) return;
   // A page that replaced the accessor through the prototype keeps its property.
-  if (desc !== undefined && desc.get !== getter) {
-    props.getters.delete(name);
-    return;
+  if (!isOwnedNamedAccessor(desc)) return;
+  // A name the page made undeletable stays on the object so a later forget retries it.
+  if (Reflect.deleteProperty(props.object, name)) {
+    props.count = Math.max(0, props.count - 1);
   }
-  // A name the page made undeletable keeps its getters entry, so a later forget retries it.
-  if (Reflect.deleteProperty(props.object, name)) props.getters.delete(name);
 }
 
 function idAttributeOf(nodeId: number): string | null {
@@ -1626,19 +1706,25 @@ function forgetSubtreeNamedGlobals(rootId: number): void {
   for (const nodeId of subtreeIdNodes(rootId)) forgetNodeNamedGlobal(nodeId);
 }
 
-// The parsed document's ids, stamped once at build. The document-scoped query already answers
-// only connected light-tree ids, so no id here needs the owner lookup.
-export function installInitialNamedGlobals(): void {
-  if (namedProperties === null) return;
-  let ids: Int32Array;
-  try {
-    ids = dom.querySelectorAll("[id]");
-  } catch {
-    return;
+function collectParentKeys(parent: object): Set<string> {
+  const keys = new Set<string>();
+  for (let p: object | null = parent; p !== null; p = Object.getPrototypeOf(p)) {
+    for (const key of Reflect.ownKeys(p)) {
+      if (typeof key === "string") keys.add(key);
+    }
   }
-  for (const nodeId of ids) {
-    const name = idAttributeOf(nodeId);
-    if (name !== null) installNamedGlobal(name);
+  return keys;
+}
+
+// The parsed document's ids, stamped once at build from `dom.startupScan()`.
+export function installInitialNamedGlobals(preScannedIds: string): void {
+  const props = namedProperties;
+  if (props === null || preScannedIds.length === 0) return;
+  const parentKeys = collectParentKeys(props.parent);
+  const names = preScannedIds.split("\0");
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name) installNamedGlobal(name, parentKeys);
   }
 }
 
@@ -1658,7 +1744,7 @@ export function syncNamedGlobals(rootId: number): void {
     installSubtreeNamedGlobals(rootId);
     return;
   }
-  if (props.getters.size === 0) return;
+  if (props.count === 0) return;
   forgetSubtreeNamedGlobals(rootId);
 }
 
@@ -1666,11 +1752,11 @@ export function syncNamedGlobals(rootId: number): void {
 // afterwards.
 export function captureNamedGlobals(ids: Iterable<number>): string[] {
   const props = namedProperties;
-  if (props === null || props.getters.size === 0) return [];
+  if (props === null || props.count === 0) return [];
   const names: string[] = [];
   for (const nodeId of ids) {
     const name = idAttributeOf(nodeId);
-    if (name !== null && props.getters.has(name)) names.push(name);
+    if (name !== null && origHasOwnProperty.call(props.object, name)) names.push(name);
   }
   return names;
 }

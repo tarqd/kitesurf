@@ -8,6 +8,7 @@
 
 import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import { pdfScenePages } from "./pdf-stream.ts";
+import { resolveInitialLayoutAtDcl } from "./initial-layout.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
 import type {
   ArgSpec,
@@ -24,11 +25,13 @@ import type {
   KeyDispatchReply,
   KeyEventInit,
   LoadCompletion,
+  ModuleLoadError,
   MouseDispatchReply,
   MouseEventInit,
   NavigateOptions,
   NavigateSummary,
   OkReply,
+  SameDocumentNavigationEvent,
   NavigateSource,
   PageScriptMethod,
   PageScriptReply,
@@ -69,11 +72,13 @@ import {
   startupCdpDebug,
   startupLagWatchdog,
   startupHasClassicAsync,
+  startupHasPreNav,
   startupHasClassicRegular,
   startupInputSnapshot,
   startupResourceDrainQuietTurns,
   startupModuleScriptCount,
   startupModuleScriptUrls,
+  startupModuleLoadErrors,
   startupPixelFree,
   startupScriptDescriptors,
   startupUserAgent,
@@ -104,6 +109,7 @@ import {
 import {
   installResourceFetchBridge,
   fetchResource,
+  fetchTextResource,
   fontsIdle,
   fontsInflightCount,
   resolveFontUrlData,
@@ -119,6 +125,7 @@ import {
   resourceInflight,
   waitForInflightZero,
   nextResourceSettle,
+  waitForResourceSettleOrTimeout,
   snapshotFetchStats,
   stylesheetCors,
 } from "./resource-fetch.ts";
@@ -126,6 +133,7 @@ import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.t
 import {
   drainWrittenScripts,
   evalInsertedOnBoa,
+  isInShadowTree,
   queueWrittenScript,
   runInsertedExternalScript,
   setModulePreloadPins,
@@ -180,6 +188,7 @@ import {
   geometryDom,
   invalidatePaintDom,
   discoverFontFaces,
+  resolveInitialLayout,
   loadFontFaces,
   takePaintPrep,
   paintPrepStats,
@@ -194,6 +203,7 @@ import {
   drainScriptSettleMicrotasks,
   drainSettleMicrotasks,
   NativePromise,
+  nativeClearTimeout,
   nativeSetTimeout,
   nativeSleep,
   yieldToPageTasks,
@@ -363,7 +373,6 @@ import {
   extractScripts,
   findParserScript,
   planScripts,
-  scriptsInScanOrder,
   runAsyncPhase,
   runModulePhase,
   runRegularPhase,
@@ -395,6 +404,7 @@ import {
   pumpDuePageTasks,
   pumpPageTask,
   pausePageTaskPump,
+  resumePausedIntervals,
   runAfterPendingReply,
   runPageTaskOrQueue,
   timerWheelStats,
@@ -402,6 +412,11 @@ import {
   yieldToDuePageTasks,
 } from "./page-tasks.ts";
 import { installGlobals } from "./globals.ts";
+import {
+  createFramePerformance,
+  markDocumentPerformanceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
 
 import {
@@ -454,6 +469,8 @@ import {
   decodeHtmlBytes,
   parseUrlForNode,
   detachedWrapperStats,
+  resetInlineHandlerHydration,
+  setEventListenerGate,
   setInlineHandlerGate,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,
@@ -464,6 +481,13 @@ import { ksInternals } from "./internals.ts";
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 
 const ISOLATE_KILL_MARKER: IsolateKillMarker = "[ks-kill]";
+// Navigation phases time against workerd's clock, captured before the page's performance object
+// replaces the global one: that object counts from its own install, so a phase that straddled
+// the swap subtracted an epoch reading from an elapsed one.
+const nativePhaseNow: () => number =
+  typeof ksGlobal.performance?.now === "function"
+    ? ksGlobal.performance.now.bind(ksGlobal.performance)
+    : ksGlobal.Date.now.bind(ksGlobal.Date);
 const nativeSetIframeImage = DomHandle.prototype.setIframeImage;
 const nativeClearIframeImage = DomHandle.prototype.clearIframeImage;
 // Selector text can come from a sheet the page cannot read. Hold the prototype method so a page
@@ -521,6 +545,7 @@ function scrollToFragment(url: string): void {
 
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
+let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -547,20 +572,25 @@ let __ksOverChain: any[] = [];
 let __ksSpaceArmedTarget: any = null;
 let __ksSuppressChar = false;
 
+function wrapStartupElements(ids: readonly number[]): ShimElement[] {
+  const out: ShimElement[] = [];
+  const resolve = state.resolveNodeId;
+  for (let i = 0; i < ids.length; i++) {
+    const node = resolve(ids[i]);
+    if (node) out.push(node);
+  }
+  return out;
+}
+
 // A parser-inserted <link rel=preload as=style> fetches at parse time, and its
 // onload handler is how pages swap rel to stylesheet. Start the fetch here and
 // fire the event the element would get.
 // https://html.spec.whatwg.org/multipage/links.html#link-type-preload
-function startParserStylePreloads(): void {
+function startParserStylePreloads(preScannedLinkIds: readonly number[]): void {
   const doc = state.document;
-  if (!doc) return;
-  let links: ArrayLike<ShimElement>;
-  try {
-    links = doc.querySelectorAll('link[rel~="preload"]');
-  } catch {
-    return;
-  }
-  for (const link of Array.from(links)) {
+  if (!doc || preScannedLinkIds.length === 0) return;
+  const links = wrapStartupElements(preScannedLinkIds);
+  for (const link of links) {
     try {
       if ((link as any).__ksStylePreloadStarted) continue;
       if (String(link.getAttribute?.("as") ?? "").toLowerCase() !== "style") continue;
@@ -932,6 +962,17 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
         transfer.push(transferable);
       }
     }
+    const parsedTarget = framePostMessageTarget(targetOrigin);
+    // A targetOrigin that names a different window is dropped before the message is
+    // serialized, so an uncloneable value still does not throw.
+    const targetWindowOrigin = frameFacadeOrigin(iframeElement);
+    if (
+      parsedTarget.comparison !== "*" &&
+      targetWindowOrigin !== "" &&
+      parsedTarget.comparison !== targetWindowOrigin
+    ) {
+      return;
+    }
     let dataJson: string;
     try {
       dataJson = JSON.stringify(message === undefined ? null : message) ?? "null";
@@ -940,18 +981,6 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       throw DOMExceptionConstructor
         ? new DOMExceptionConstructor("The object could not be cloned.", "DataCloneError")
         : new Error("DataCloneError: the object could not be cloned.");
-    }
-    const targetOriginValue = targetOrigin === undefined ? "/" : String(targetOrigin);
-    if (targetOriginValue !== "*" && targetOriginValue !== "/") {
-      try {
-        new URL(targetOriginValue);
-      } catch {
-        const DOMExceptionConstructor: any = ksGlobal.DOMException;
-        const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${targetOriginValue}'.`;
-        throw DOMExceptionConstructor
-          ? new DOMExceptionConstructor(message, "SyntaxError")
-          : new Error(message);
-      }
     }
     const MessagePortConstructor: any = ksGlobal.MessagePort;
     const dataCloneError = (message: string) => {
@@ -996,10 +1025,82 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       params: {
         toFrameOwnerId: typeof iframeElement?._id === "number" ? iframeElement._id : -1,
         dataJson,
-        targetOrigin: targetOriginValue,
+        targetOrigin: parsedTarget.wire,
       },
     });
   };
+}
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
+function framePostMessageSyntaxError(text: string): Error {
+  const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${text}'.`;
+  const DOMExceptionConstructor: unknown = ksGlobal.DOMException;
+  if (typeof DOMExceptionConstructor === "function") {
+    try {
+      return new (DOMExceptionConstructor as new (text: string, name: string) => Error)(
+        message,
+        "SyntaxError",
+      );
+    } catch {}
+  }
+  const error = new Error(message);
+  error.name = "SyntaxError";
+  return error;
+}
+
+// "/" is this realm's own origin. An opaque document serializes it as "null".
+function framePostMessageCallerOrigin(): string {
+  return state.documentOrigin || "null";
+}
+
+type FramePostMessageTarget = { wire: string; comparison: string };
+
+// Validates the targetOrigin argument. `wire` is what the upstream route sees; `comparison`
+// is the serialized origin to compare against the target window, with "/" already resolved.
+function framePostMessageTarget(value: unknown): FramePostMessageTarget {
+  if (value === undefined) return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  const text = String(value);
+  if (text === "*") return { wire: "*", comparison: "*" };
+  if (text === "/") return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw framePostMessageSyntaxError(text);
+  }
+  // A URL with an opaque origin (javascript:, data:, about:) cannot name a window, so HTML
+  // rejects it instead of delivering nowhere.
+  if (parsed.origin === "" || parsed.origin === "null") {
+    throw framePostMessageSyntaxError(text);
+  }
+  return { wire: parsed.origin, comparison: parsed.origin };
+}
+
+function iframeFacadeUrl(iframeEl: any): string {
+  try {
+    const location = iframeEl?.__ks_iframeContentWindow?.location;
+    return location ? String(location) : "";
+  } catch {
+    return "";
+  }
+}
+
+// The committed origin of the child this facade posts to, or "" when it is opaque or not
+// yet navigated. Only a tuple origin can prove a mismatch worth dropping.
+function frameFacadeOrigin(iframeEl: unknown): string {
+  const url = iframeFacadeUrl(iframeEl);
+  if (!url) return "";
+  try {
+    const origin = new URL(url).origin;
+    if (origin !== "null") return origin;
+  } catch {
+    return "";
+  }
+  // about:blank, about:srcdoc and javascript: documents inherit the embedder's origin.
+  if (/^about:(blank|srcdoc)([?#]|$)/i.test(url) || /^javascript:/i.test(url)) {
+    return framePostMessageCallerOrigin();
+  }
+  return "";
 }
 
 const FACADE_LOCATION_PARTS = [
@@ -1242,6 +1343,9 @@ function __decorateContentWindow(contentWindow: any) {
     "MessageEvent",
     "CustomEvent",
     "DOMException",
+    "MessageChannel",
+    "MessagePort",
+    "BroadcastChannel",
     "NodeList",
     "HTMLCollection",
     "DOMParser",
@@ -1291,6 +1395,80 @@ function __decorateContentWindow(contentWindow: any) {
       contentWindow[globalName] = pageGlobal[globalName];
     }
   }
+  // A child document has its own time origin, so it cannot share the parent's performance.
+  try {
+    const framePerformance = createFramePerformance();
+    if (framePerformance) {
+      Object.defineProperty(contentWindow, "performance", {
+        value: framePerformance,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  } catch {}
+  __installFrameBroadcastChannel(contentWindow as Record<string, unknown>);
+}
+
+// A same-origin child shares this realm's BroadcastChannel registry, which the shim
+// keys by document origin and name, so same-name channels hear each other. An opaque
+// child never reaches this decorator: its facade is cross-origin and exposes no
+// constructor, which keeps its channels isolated from the embedder's.
+function __installFrameBroadcastChannel(contentWindow: Record<string, unknown>): void {
+  const ownerIframe: unknown = Reflect.get(contentWindow, "frameElement");
+  const stampOwner = (channel: unknown): void => {
+    if (!isObjectRecord(channel)) return;
+    try {
+      Object.defineProperty(channel, "__ksOwnerIframe", {
+        value: ownerIframe,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+  };
+  const BroadcastChannelConstructor: unknown = Reflect.get(ksGlobal, "BroadcastChannel");
+  if (typeof BroadcastChannelConstructor === "function") {
+    const Base = BroadcastChannelConstructor as new (...args: unknown[]) => object;
+    const FrameBroadcastChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(this);
+      }
+    };
+    try {
+      Object.defineProperty(FrameBroadcastChannel, "name", {
+        value: "BroadcastChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameBroadcastChannel, "length", {
+        value: 1,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.BroadcastChannel = FrameBroadcastChannel;
+  }
+  const MessageChannelConstructor: unknown = Reflect.get(ksGlobal, "MessageChannel");
+  if (typeof MessageChannelConstructor === "function") {
+    const Base = MessageChannelConstructor as new (...args: unknown[]) => object;
+    const FrameMessageChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(Reflect.get(this, "port1"));
+        stampOwner(Reflect.get(this, "port2"));
+      }
+    };
+    try {
+      Object.defineProperty(FrameMessageChannel, "name", {
+        value: "MessageChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameMessageChannel, "length", {
+        value: 0,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.MessageChannel = FrameMessageChannel;
+  }
 }
 
 const iframeElementsByFrameId = new Map<string, unknown>();
@@ -1338,17 +1516,10 @@ function lookupFrameWindow(frameId: string): unknown {
   return iframeElement.__ks_iframeContentWindow;
 }
 
-function preinstallStaticIframes() {
-  const document = ksGlobal.document;
-  if (!document || typeof document.querySelectorAll !== "function") return;
+function preinstallStaticIframes(preScannedIframeIds: readonly number[]) {
   const DOMParserConstructor = ksGlobal.DOMParser;
-  if (!DOMParserConstructor) return;
-  let iframeElements: any;
-  try {
-    iframeElements = document.querySelectorAll("iframe");
-  } catch {
-    return;
-  }
+  if (!DOMParserConstructor || preScannedIframeIds.length === 0) return;
+  const iframeElements = wrapStartupElements(preScannedIframeIds);
   const win = ksGlobal.window ?? globalThis;
   for (const iframeElement of iframeElements as any) {
     if (!iframeElement) continue;
@@ -2012,6 +2183,7 @@ function dispatchWindowUnload(): void {
 }
 
 setInlineHandlerGate(inlineHandlerAllowed);
+setEventListenerGate(() => !state.scriptExecutionDisabled);
 
 function compileEventAttribute(element: any, handlerName: string): void {
   try {
@@ -2043,6 +2215,35 @@ function pickDomParserMime(contentType: string | null | undefined) {
   if (mediaType === "image/svg+xml") return "image/svg+xml";
   if (mediaType === "application/xml" || mediaType === "text/xml") return "application/xml";
   return "text/html";
+}
+
+// The media type of a Content-Type header without parameters, lowercased, or
+// null when the header is absent or empty. `document.contentType` reports this
+// form, not the DOMParser type the tree was built with.
+function mediaTypeEssence(contentType: string | null | undefined): string | null {
+  if (typeof contentType !== "string" || contentType.trim().length === 0) return null;
+  return contentType.split(";")[0].trim().toLowerCase() || null;
+}
+
+interface DocumentDoctypeInfo {
+  name: string;
+  publicId: string;
+  systemId: string;
+}
+
+// The source's leading doctype identifiers. HTML lowercases the name; XML/XHTML keeps it,
+// because the tokenizer is case-sensitive.
+function leadingDoctypeInfo(
+  source: NavigateSource,
+  docContentType: string,
+): DocumentDoctypeInfo | null {
+  const doctype = source.doctype;
+  if (!doctype) return null;
+  return {
+    name: docContentType === "text/html" ? doctype.name.toLowerCase() : doctype.name,
+    publicId: doctype.publicId,
+    systemId: doctype.systemId,
+  };
 }
 
 // Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
@@ -2560,7 +2761,19 @@ const IFRAME_INSTALL_WAIT_MS = 5_000;
 
 const TLA_SETTLE_BUDGET_MS = 1_500;
 
+function markFramePerformanceLoad(iframeElement: any): void {
+  try {
+    const contentWindow: unknown = iframeElement?.__ks_iframeContentWindow;
+    if (contentWindow === null || typeof contentWindow !== "object") return;
+    const framePerformance: unknown = Reflect.get(contentWindow, "performance", contentWindow);
+    if (framePerformance === null || typeof framePerformance !== "object") return;
+    const mark: unknown = Reflect.get(framePerformance, "__ksMarkLoadEvent", framePerformance);
+    if (typeof mark === "function") Reflect.apply(mark, framePerformance, []);
+  } catch {}
+}
+
 function fireIframeLoad(iframeElement: any) {
+  markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
     if (!EventConstructor) return;
@@ -2722,12 +2935,35 @@ function isTextControl(node: ShimElement | null): node is TextControl {
 type MouseInputEvent = NonNullable<Parameters<BuildDocumentResult["__ks_activateLabel"]>[1]> &
   Partial<InstanceType<BuildDocumentResult["WheelEvent"]>>;
 
+// A wheel gesture keeps the document point its first event hit-tested. Scrolling can move a
+// different element under the pointer, but every event in the gesture still targets the element
+// the gesture started on. The engine marks continuations; any other input starts a new gesture.
+let wheelTransactionPoint: { x: number; y: number } | null = null;
+
+function wheelPointFor(
+  clientX: number,
+  clientY: number,
+  continuing: boolean,
+): { x: number; y: number } {
+  if (!continuing || !wheelTransactionPoint) {
+    wheelTransactionPoint = { x: clientX + state.scrollX, y: clientY + state.scrollY };
+  }
+  return wheelTransactionPoint;
+}
+
+function endWheelTransaction(): void {
+  wheelTransactionPoint = null;
+}
+
 function mouseTargetAtPoint(
   eventType: string,
   clientX: number,
   clientY: number,
   event: MouseInputEvent,
+  docPoint?: { x: number; y: number } | null,
 ): MouseTarget | null {
+  const hitX = docPoint ? docPoint.x : clientX + state.scrollX;
+  const hitY = docPoint ? docPoint.y : clientY + state.scrollY;
   let targetEl: MouseTarget | null = null;
   try {
     const paint = ensurePaintDom();
@@ -2737,7 +2973,7 @@ function mouseTargetAtPoint(
     } catch {}
     let paintHitId: unknown;
     try {
-      paintHitId = paint.elementFromPoint(clientX + state.scrollX, clientY + state.scrollY);
+      paintHitId = paint.elementAtDocumentPoint(hitX, hitY);
     } catch {
       invalidatePaintDom();
       paintHitId = -1;
@@ -2753,7 +2989,7 @@ function mouseTargetAtPoint(
       typeof targetEl.pseudo === "function"
     ) {
       try {
-        const kind = paint.pseudoKindAtPoint(clientX + state.scrollX, clientY + state.scrollY);
+        const kind = paint.pseudoKindAtPoint(hitX, hitY);
         if (kind === 1 || kind === 2) {
           event.pseudoTarget = targetEl.pseudo(kind === 1 ? "::before" : "::after");
         }
@@ -3431,11 +3667,7 @@ function submitFormOnEnter(focused: ShimElement): string | null {
 
 function dispatchEnterChange(focused: ShimElement): void {
   try {
-    const changeEvent = new (shimEventCtor("Event"))("change", {
-      bubbles: true,
-      cancelable: false,
-    });
-    __ks_dispatchTrusted(focused, changeEvent);
+    __ks_commitTextChange?.(focused);
   } catch {}
 }
 
@@ -3619,6 +3851,72 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   } catch {}
 }
 
+function dispatchModuleLoadError(
+  loadError: ModuleLoadError,
+  parserScripts: ReadonlyMap<number, { node: ShimElement; src: string }>,
+): void {
+  if (loadError.src) {
+    try {
+      let el: ShimElement | null =
+        loadError.domIndex !== undefined
+          ? (parserScripts.get(loadError.domIndex)?.node ?? null)
+          : null;
+      if (!el) {
+        const scripts =
+          typeof state.document?.querySelectorAll === "function"
+            ? state.document.querySelectorAll("script")
+            : [];
+        el = findModuleScriptElement(scripts, loadError.src, loadError.domIndex);
+      }
+      if (el && typeof el.dispatchEvent === "function") {
+        el.dispatchEvent(new (shimEventCtor("Event"))("error"));
+      }
+    } catch {}
+  }
+  console.error(loadError.message);
+}
+
+function findModuleScriptElement(
+  scripts: ArrayLike<ShimElement>,
+  src: string,
+  domIndex: number | undefined,
+): ShimElement | null {
+  if (domIndex !== undefined) return scripts[domIndex] ?? null;
+  for (let i = 0; i < scripts.length; i++) {
+    const node = scripts[i];
+    if (node?.getAttribute?.("src") === src) return node;
+  }
+  return null;
+}
+
+async function runPreNavBucket(
+  bundleExec: string[],
+  scriptStartedAt: number,
+  nowMs: () => number,
+): Promise<void> {
+  try {
+    const mod = await import("./__ks_user_pre_nav.js");
+    const run = (mod && mod.default && mod.default.run) || mod.run;
+    if (typeof run !== "function") {
+      bundleExec.push("pre-nav:no-run-export");
+      console.error("[kitesurf] pre-nav bucket: no run() export", Object.keys(mod || {}));
+      return;
+    }
+    await run();
+    bundleExec.push("pre-nav:run-ok(ms=" + Math.round(nowMs() - scriptStartedAt) + ")");
+  } catch (error) {
+    const PRE_NAV_ERROR_DETAIL_CHARS = 200;
+    const detail = classicBucketErrorDetail(error);
+    bundleExec.push("pre-nav:threw(" + detail.slice(0, PRE_NAV_ERROR_DETAIL_CHARS) + ")");
+    pushException(error, {
+      scriptId: "bundle:pre-nav",
+      url: "/__ks_user_pre_nav.js",
+      text: "Uncaught",
+    });
+    console.error("[kitesurf] pre-nav bucket threw: " + detail);
+  }
+}
+
 async function runClassicRegularBucket(
   bundleExec: string[],
   scriptStartedAt: number,
@@ -3729,9 +4027,13 @@ function cycleCollectStatsForLog(): unknown {
 
 const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
-/** The navigate source: the engine's, or one built from `html` when the caller sent a string. */
+/** The navigate source: the engine's, or a JS-scanned UTF-8 source for raw strings. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
-  if (typeof html === "object" && html !== null) return html;
+  if (typeof html === "object" && html !== null && html.utf8.byteLength > 0) {
+    return html;
+  }
+  // An empty source is the unparsed blank document; parse the canonical empty tree so it
+  // still has html, head and body.
   return navigateSourceOf(typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT);
 }
 
@@ -3753,6 +4055,36 @@ function logNavigateInput(source: NavigateSource, url: string): void {
   } catch {}
 }
 
+// The engine prefetches external scripts before the page parses, and the startup probe carries
+// the descriptors it baked. Both feed the page's Resource Timing entries so a script the page
+// can see in the DOM is also visible through performance.getEntriesByType("resource").
+function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
+  let base = pageUrl;
+  const documentBase = state.document?.baseURI;
+  if (typeof documentBase === "string" && documentBase.length > 0) base = documentBase;
+  const seeds: ResourceTimingSeed[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    let resolved: string;
+    try {
+      resolved = base ? new URL(value, base).toString() : new URL(value).toString();
+    } catch {
+      return;
+    }
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    seeds.push({ name: resolved, initiatorType: "script" });
+  };
+  for (const descriptor of startupScriptDescriptors) {
+    if (descriptor === null || typeof descriptor !== "object") continue;
+    // Resolve the author's src against the document base rather than the engine's rewritten
+    // resolvedSrc, which can name a baked registry file or the internal data origin.
+    add(descriptor.src);
+  }
+  return seeds;
+}
+
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   async fetch(_req: Request) {
     return new Response("PageScript", { status: 404 });
@@ -3766,6 +4098,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.navigateStarted = true;
     startCycleCollector();
     const safeUrl = typeof url === "string" ? url : "about:blank";
+    // An unparsed blank document, such as the initial about:blank or an empty response body, is
+    // no-quirks even though it has no doctype.
+    const blankDocument =
+      (typeof html === "string" ? html.length === 0 : !html || html.utf8.byteLength === 0) ||
+      safeUrl === "about:blank" ||
+      safeUrl === "";
     let source: NavigateSource | null = navigateSourceFor(html);
     if (startupCdpDebug) logNavigateInput(source, safeUrl);
     const initialCookies =
@@ -3790,10 +4128,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       this.installBindings(navigateOptions.bindingNames);
     }
 
-    const nowMs =
-      typeof performance !== "undefined" && performance.now
-        ? () => performance.now()
-        : () => Date.now();
+    const nowMs = nativePhaseNow;
     const phases = {};
 
     const isTraced = !!(navigateOptions && navigateOptions.traced === true);
@@ -3850,6 +4185,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // The engine carries the effective sandbox restrictions for this committed document. A
     // missing set on a main frame grants every capability.
     state.sandbox = navigateOptions?.sandbox ?? SANDBOX_ALLOW_ALL;
+    state.scriptExecutionDisabled = navigateOptions?.scriptExecutionDisabled === true;
     state.documentOrigin = state.sandbox.sameOrigin ? pageOriginFromUrl(safeUrl) : "";
     state.ancestorOrigins = navigateOptions?.ancestorOrigins ?? [];
     state.opaqueOriginId = crypto.randomUUID();
@@ -3936,6 +4272,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
+    const docContentType = mediaTypeEssence(navigateOptions?.contentType) || "text/html";
+    const doctypeInfo = leadingDoctypeInfo(source, docContentType);
+    // XML/XHTML is always no-quirks. So is an unparsed blank document, which has no doctype to
+    // inspect; a parsed HTML document without one is quirks.
+    const compatMode: "CSS1Compat" | "BackCompat" =
+      blankDocument || docContentType !== "text/html" || doctypeInfo !== null
+        ? "CSS1Compat"
+        : "BackCompat";
     const marker = sourceDoctype
       ? `__kitesurf_doctype_${Math.random().toString(36).slice(2)}__`
       : null;
@@ -3967,6 +4311,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     source = null;
     state.dom = navigateDom;
     noteNavigateText(navigateDom);
+    if (!fontDeferActive()) {
+      demandFacesForScriptText(navigateDom);
+    }
     state.sourceDoctype =
       sourceDoctype && marker ? { markup: unsharedString(sourceDoctype.markup), marker } : null;
     if (
@@ -3988,9 +4335,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const internalState = getInternalState();
         internalState.viewportW = viewportWidth;
         internalState.viewportH = viewportHeight;
+        internalState.devicePixelRatio = readDevicePixelRatio(navigateOptions.deviceScaleFactor);
       } catch {}
       try {
         state.dom.setViewport(viewportWidth, viewportHeight);
+      } catch {}
+    }
+    if (
+      navigateOptions?.layoutMode &&
+      navigateOptions.layoutMode !== "full" &&
+      typeof state.dom.setLayoutMode === "function"
+    ) {
+      try {
+        state.dom.setLayoutMode(navigateOptions.layoutMode);
       } catch {}
     }
     ksInternals.domDebug = state.dom;
@@ -4002,6 +4359,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
+    const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
+    let bufferingSameDocumentNavigations = true;
     const built = ksSpan("dom.build_document", null, () =>
       buildDocument(navigateDom, {
         pageUrl: safeUrl,
@@ -4010,6 +4370,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
         doctypeMarker: marker,
+        contentType: docContentType,
+        compatMode,
+        doctypeInfo,
         userAgent: startupUserAgent,
         referrer: startupReferrer,
         canonicalizeInlineStyle: (css: string) => {
@@ -4130,23 +4493,43 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
                   : "other";
-            const report = () => {
+            const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
               try {
                 sendUpstreamEvent({
                   event: "kitesurf.navigatedWithinDocument",
                   params: {
-                    url: newUrl,
-                    navigationType,
-                    kind,
-                    previousUrl: previous,
+                    url: nav.url,
+                    navigationType: nav.navigationType,
+                    kind: nav.kind,
+                    previousUrl: nav.previousUrl,
                   },
                 });
               } catch {}
             };
+            const navEvent: SameDocumentNavigationEvent = {
+              url: newUrl,
+              navigationType,
+              kind,
+              previousUrl: previous,
+            };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.
-            if (kind === "navigate") nativeSetTimeout(() => runAfterPendingReply(report), 0);
-            else report();
+            if (kind === "navigate") {
+              nativeSetTimeout(() => runAfterPendingReply(() => sendNavEvent(navEvent)), 0);
+            } else if (bufferingSameDocumentNavigations) {
+              if (navigateSameDocumentEvents.length < MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS) {
+                navigateSameDocumentEvents.push(navEvent);
+              } else {
+                // Overflow: flush buffered entries in order so page loops stay bounded in memory
+                // and below workerd's RPC reply size cap, then stream live.
+                bufferingSameDocumentNavigations = false;
+                for (const buffered of navigateSameDocumentEvents) sendNavEvent(buffered);
+                navigateSameDocumentEvents.length = 0;
+                sendNavEvent(navEvent);
+              }
+            } else {
+              sendNavEvent(navEvent);
+            }
           }
         },
         getRectByAuthId: (authId: number) => {
@@ -4204,6 +4587,16 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return -1;
           }
         },
+        hitTestElementsViaPaint: (x: number, y: number) => {
+          const paint = ensurePaintDom();
+          if (!paint || paint.layoutMode?.() === "off") return null;
+          try {
+            return Array.from(paint.elementsFromPoint(x + state.scrollX, y + state.scrollY));
+          } catch {
+            invalidatePaintDom();
+            return null;
+          }
+        },
         getComputedStyleForAuthId: (authId: number, pseudo?: string) =>
           computedStyleForAuthId(authId, pseudo),
         getComputedStyleValueForAuthId: (authId: number, name: string) =>
@@ -4223,25 +4616,45 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     );
     state.document = built.document;
     state.window = built.window;
+    state.resolveNodeId = built.nodeFor || (() => null);
+    const startupScan = built.startupScan;
     try {
-      void resolveExternalSvgSprites();
+      void resolveExternalSvgSprites(wrapStartupElements(startupScan.svgUses));
     } catch {}
     state.setReadyState = built.setReadyState || (() => {});
     state.drainCookieWrites = built.drainCookieWrites || (() => []);
     state.setCookieString = built.setCookieString || (() => {});
-    state.resolveNodeId = built.nodeFor || (() => null);
     state.notifyImageResults = built.notifyImageResults || (() => {});
     state.notifyStylesheetResults = built.notifyStylesheetResults || (() => {});
+    getInternalState().fetchTextTrack = (url: string) => fetchTextResource(url, "TextTrack");
     state.getActiveElement = built.getActiveElement || (() => null);
     state.drainCdpMutationsRaw = built.drainCdpMutations || (() => []);
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
+    __ks_commitTextChange = built.__ks_commitTextChange;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
-    installGlobals(state.document, state.window, built);
-    startParserStylePreloads();
-    preinstallStaticIframes();
+    const resourceTimings: ResourceTimingSeed[] = [];
+    {
+      const seenResourceNames = new Set<string>();
+      const addResourceTiming = (seed: ResourceTimingSeed): void => {
+        if (seenResourceNames.has(seed.name)) return;
+        seenResourceNames.add(seed.name);
+        resourceTimings.push(seed);
+      };
+      for (const seed of navigateOptions?.resourceTimings ?? []) addResourceTiming(seed);
+      for (const seed of startupResourceTimings(safeUrl)) addResourceTiming(seed);
+    }
+    installGlobals(state.document, state.window, built, {
+      resourceTimings,
+      crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
+    });
+    startParserStylePreloads(startupScan.preloadLinks);
+    preinstallStaticIframes(startupScan.iframes);
     ksSpan("dom.mark_engine_functions", null, () =>
-      markEngineFunctions([globalThis, state.window, state.document]),
+      markEngineFunctions(
+        [globalThis, state.window, state.document],
+        built.namedPropertiesObject ? [built.namedPropertiesObject] : [],
+      ),
     );
     getInternalState().afterIframeInsert = (iframeEl: unknown) => {
       try {
@@ -4299,9 +4712,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // reaches its own element after inserts shift the ordinals, or after it leaves the tree.
     const parserScripts = new Map<number, { node: ShimElement; src: string }>();
     try {
-      const nodes = scriptsInScanOrder();
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
+      const resolve = state.resolveNodeId;
+      for (let i = 0; i < startupScan.scripts.length; i++) {
+        const node = resolve(startupScan.scripts[i]) as ShimElement | null | undefined;
         const parsedSrc = node?.getAttribute?.("src")?.trim();
         if (node && parsedSrc) parserScripts.set(i, { node, src: parsedSrc });
       }
@@ -4352,7 +4765,26 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (!source) return;
       const runInline = () => {
+        const cs = getInternalState();
+        const previous = {
+          src: cs.currentScriptSrc,
+          domIndex: cs.currentScriptDomIndex,
+          bodyKey: cs.currentScriptBodyKey,
+          rawSrc: cs.currentScriptRawSrc,
+          nodeId: cs.currentScriptNodeId,
+        };
         try {
+          if (rec.type === "module" || (typeof rec.id === "number" && isInShadowTree(rec.id))) {
+            cs.setCurrentScript?.(null);
+          } else {
+            cs.setCurrentScript?.(
+              "",
+              undefined,
+              undefined,
+              undefined,
+              typeof rec.id === "number" ? rec.id : undefined,
+            );
+          }
           evalInsertedOnBoa(source);
         } catch (err) {
           try {
@@ -4361,6 +4793,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               err instanceof Error ? err.message : String(err),
             );
           } catch {}
+        } finally {
+          cs.setCurrentScript?.(
+            previous.src,
+            previous.domIndex,
+            previous.bodyKey,
+            previous.rawSrc,
+            previous.nodeId,
+          );
         }
       };
       const inlineMeta = { url: null, nonce, body: source };
@@ -4392,7 +4832,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     emitNavigateDiagnostic("end", "shim");
     markPhase("shimMs");
-    if (fontDeferActive() && hasScriptObservers) {
+    if (
+      fontDeferActive() &&
+      hasScriptObservers &&
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled
+    ) {
       await awaitDeferredFontBytes();
     }
     emitNavigateDiagnostic("start", "regular_scripts");
@@ -4403,7 +4848,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const useBundle =
       startupHasClassicRegular || startupHasClassicAsync || startupModuleScriptCount > 0;
 
-    if (startupHasClassicRegular || startupModuleScriptCount > 0) {
+    if (
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
+      (startupHasClassicRegular || startupModuleScriptCount > 0)
+    ) {
       const CSS_CRITICAL_RESOURCE_WAIT_BUDGET_MS = 5000;
       const CSS_CRITICAL_RESOURCE_POLL_INTERVAL_MS = 25;
       const cssStart = Date.now();
@@ -4436,6 +4885,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     if (
       navigateOptions?.earlyScene &&
       state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
       (startupHasClassicRegular || startupModuleScriptCount > 0)
     ) {
       const earlySceneStart = nowMs();
@@ -4445,9 +4895,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
 
-    if (!state.sandbox.scripts) {
-      // Without allow-scripts the document still parses, lays out and fires lifecycle events.
-      bundleExec.push("sandbox:scripts-disabled");
+    if (!state.sandbox.scripts || state.scriptExecutionDisabled) {
+      // Without scripts the document still parses, lays out and fires lifecycle events.
+      bundleExec.push(
+        !state.sandbox.scripts ? "sandbox:scripts-disabled" : "emulation:scripts-disabled",
+      );
+      if (state.sandbox.scripts && startupHasPreNav) {
+        await runPreNavBucket(bundleExec, nowMs(), nowMs);
+      }
     } else if (useBundle) {
       if (startupHasClassicRegular) {
         bundleExec.push("classic:start");
@@ -4499,6 +4954,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 url: moduleUrl || "/__ks_user_module_" + moduleIndex + ".js",
                 text: "Uncaught",
               });
+              try {
+                if (state.window) {
+                  const ErrorEventCtor =
+                    (state.window as any).ErrorEvent ?? (globalThis as any).ErrorEvent;
+                  if (typeof ErrorEventCtor === "function") {
+                    const ev = new ErrorEventCtor("error", {
+                      message: errorMessageOrValue(error),
+                      filename: moduleUrl || "",
+                      error,
+                      cancelable: true,
+                    });
+                    __ks_dispatchTrusted(state.window, ev);
+                  }
+                }
+              } catch {}
               console.error(
                 "[kitesurf] user module " + moduleIndex + " (" + moduleUrl + ") threw:",
                 error,
@@ -4506,12 +4976,26 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             },
           );
         for (let moduleIndex = 0; moduleIndex < startupModuleScriptCount; moduleIndex++) {
+          const loadError = startupModuleLoadErrors?.[moduleIndex];
+          if (loadError) {
+            dispatchModuleLoadError(loadError, parserScripts);
+            moduleSuccessCount++;
+            await NativePromise.resolve();
+            continue;
+          }
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";
           const moduleImport = trackModuleImport(moduleIndex, moduleUrl, importModule(moduleUrl));
+          let timerId: ReturnType<typeof setTimeout> | undefined;
           const outcome = await NativePromise.race([
             moduleImport.then(() => "settled" as const),
-            nativeSleep(0).then(() => "pending" as const),
+            new NativePromise<"pending">((resolve) => {
+              timerId = nativeSetTimeout(() => {
+                timerId = undefined;
+                resolve("pending");
+              }, 0);
+            }),
           ]);
+          if (timerId !== undefined) nativeClearTimeout(timerId);
           if (outcome === "pending") {
             bundleExec.push("module:tla-parked[" + moduleIndex + "]");
             drainInitShims();
@@ -4570,11 +5054,41 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
     scrollToFragment(state.pageUrl);
+    markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
       cancelable: false,
     });
+    markDocumentPerformanceTiming("domContentLoadedEnd");
 
+    // Resolve initial layout before navigate returns when no critical stylesheets are
+    // pending, so Page.setDocumentContent and inline pages hand off a warm layout without
+    // serializing CSS image/@font-face discovery behind <img> fetches.
+    let initialLayoutResolved = false;
+    const resolveInitialLayoutOnce = (): boolean => {
+      if (initialLayoutResolved || fontDeferActive()) return false;
+      initialLayoutResolved = true;
+      resolveInitialLayout();
+      return true;
+    };
+    const hasPendingCriticalResources = (): boolean => {
+      if (!state.dom || typeof state.dom.hasPendingCriticalResources !== "function") return false;
+      try {
+        return !!state.dom.hasPendingCriticalResources();
+      } catch {
+        return false;
+      }
+    };
+    const initialLayoutWait = resolveInitialLayoutAtDcl({
+      hasPendingCriticalResources,
+      blockingInflightCount,
+      drainSettleMicrotasks,
+      resolveInitialLayoutOnce,
+    });
+    if (initialLayoutWait) await initialLayoutWait;
+
+    // Stop buffering before loadCompletion so async scripts and load handlers stream live.
+    bufferingSameDocumentNavigations = false;
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
       const loadPhases: Record<string, number> = {};
@@ -4586,7 +5100,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
 
       emitNavigateDiagnostic("start", "async_scripts");
-      if (useBundle && state.sandbox.scripts) {
+      if (useBundle && state.sandbox.scripts && !state.scriptExecutionDisabled) {
         if (startupHasClassicAsync) {
           try {
             const mod = (await importModule("./__ks_user_classic_async.js")) as {
@@ -4623,7 +5137,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const POLL_INTERVAL_MS = 10;
         const SUBRESOURCE_INFLIGHT_WAIT_BACKSTOP_MS = 1_000;
         const QUIET_TURNS = Math.max(1, startupResourceDrainQuietTurns);
-        const MAX_RESOURCE_DRAIN_POLLS = 400;
+        const MAX_RESOURCE_DRAIN_POLLS = 2_000;
         const resourceDrainStartedAt = nowMs();
         const statsAtStart = snapshotFetchStats();
         let pollCount = 0;
@@ -4633,17 +5147,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         while (true) {
           if (sessionClosing) throw SESSION_CLOSED_ERROR;
           if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
-          let hasCriticalResources = false;
-          if (state.dom && typeof state.dom.hasPendingCriticalResources === "function") {
-            try {
-              hasCriticalResources = !!state.dom.hasPendingCriticalResources();
-            } catch {
-              hasCriticalResources = false;
-            }
-          }
+          // Synchronous settles (non-HTTP or data URLs) queue ResourceLoad without a host fetch.
+          try {
+            (state.dom as { pumpResourceMessages?: () => void } | null)?.pumpResourceMessages?.();
+          } catch {}
+          let hasCriticalResources = hasPendingCriticalResources();
           try {
             reevaluateDeferredUrls();
           } catch {}
+          if (!hasCriticalResources && resolveInitialLayoutOnce()) {
+            // Layout discovery can queue CSS background-image or @font-face fetches; re-check
+            // critical resources before treating the drain as quiet.
+            hasCriticalResources = hasPendingCriticalResources();
+          }
           const hasBlockingSubresources = blockingInflightCount() > 0;
           const iframeGateHeld = awaitingIframeInstalls;
           const iframeInstallGatePending =
@@ -4692,11 +5208,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               // the isolate in a microtask chain.
               await nativeSleep(0);
             } else {
-              await NativePromise.race([nativeSleep(POLL_INTERVAL_MS), sessionClosingSignal]);
+              await NativePromise.race([
+                waitForResourceSettleOrTimeout(POLL_INTERVAL_MS),
+                sessionClosingSignal,
+              ]);
             }
           }
           if (nowMs() - resourceDrainStartedAt > RESOURCE_WAIT_BUDGET_MS) break;
         }
+        resolveInitialLayoutOnce();
         const statsAtEnd = snapshotFetchStats();
         emitNavigateDiagnostic("end", "resource_drain", {
           polls: pollCount,
@@ -4733,8 +5253,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       state.loadEventFired = true;
       state.setReadyState("complete");
+      markDocumentPerformanceTiming("domComplete");
       dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
+      markDocumentPerformanceTiming("loadStart");
       dispatchLifecycle(state.window, "load", { bubbles: false });
+      markDocumentPerformanceTiming("loadEnd");
       dispatchLifecycle(state.window, "pageshow", { bubbles: false });
 
       let postLoadPassCount = 0;
@@ -4798,6 +5321,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       phases,
       bundleExec,
       fontDegradedReads: deferredDegradedReads(),
+      ...(navigateSameDocumentEvents.length > 0
+        ? { sameDocumentNavigations: navigateSameDocumentEvents }
+        : {}),
     };
   }
 
@@ -5000,16 +5526,22 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   }
 
   async deliverMessage(params: DeliverMessageParams): Promise<{ ok: boolean; error?: string }> {
-    const { dataJson, origin, sourceFrameOwnerId, fromParent } = params ?? {};
+    const { dataJson, origin, sourceFrameOwnerId, fromParent, targetFrameId } = params ?? {};
     let data: unknown = null;
     try {
       data = JSON.parse(String(dataJson ?? "null"));
     } catch {}
     const pageGlobal: any = globalThis;
     const win = pageGlobal.window ?? pageGlobal;
+    let target: any = win;
+    if (typeof targetFrameId === "string" && targetFrameId.length > 0) {
+      const frameWindow = lookupFrameWindow(targetFrameId);
+      if (!frameWindow) return { ok: false, error: "Execution context was destroyed." };
+      target = frameWindow;
+    }
     let source: unknown = null;
     if (fromParent) {
-      source = win.parent ?? null;
+      source = target.parent ?? null;
     } else if (typeof sourceFrameOwnerId === "number" && sourceFrameOwnerId > 0) {
       try {
         const iframes = pageGlobal.document?.querySelectorAll?.("iframe") ?? [];
@@ -5028,6 +5560,23 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         origin: String(origin ?? ""),
         source,
       });
+      if (target !== win) {
+        // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
+        // handler the page set on the frame window.
+        runPageTaskOrQueue(() => {
+          let handler: unknown;
+          try {
+            handler = Reflect.get(target, "onmessage");
+          } catch {
+            return;
+          }
+          if (typeof handler !== "function") return;
+          try {
+            Reflect.apply(handler, target, [event]);
+          } catch {}
+        });
+        return { ok: true };
+      }
       runPageTaskOrQueue(() => win.dispatchEvent(event));
       return { ok: true };
     } catch (e) {
@@ -5051,6 +5600,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       mimeType,
       crossOrigin,
       sandbox,
+      doctype,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
@@ -5093,8 +5643,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const parserMime = pickDomParserMime(mimeType);
         contentDoc = parser.parseFromString(sourceHtml, parserMime);
         if (contentDoc) (contentDoc as any)._mutable = true;
+        // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
+        // arrives separately for isEqualNode to compare.
+        if (contentDoc && doctype) {
+          (contentDoc as { __ksSetDoctype?: (doctype: unknown) => void }).__ksSetDoctype?.(doctype);
+        }
         // A facade parsed here must not keep an inline handler from a script-disabled child.
-        if (contentDoc && sandbox && !sandbox.scripts) stripInlineHandlers(contentDoc);
+        if (contentDoc && ((sandbox && !sandbox.scripts) || state.scriptExecutionDisabled)) {
+          stripInlineHandlers(contentDoc);
+        }
         // An initial about:blank child inherits its creator's referrer.
         setFrameReferrer(
           contentDoc,
@@ -5487,7 +6044,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         event = new (shimEventCtor("MouseEvent"))(eventType, eventInit);
       }
 
-      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event);
+      let wheelPoint: { x: number; y: number } | null = null;
+      if (eventType === "wheel") {
+        wheelPoint = wheelPointFor(clientX, clientY, init._kitesurfWheelTransaction === true);
+      } else {
+        endWheelTransaction();
+      }
+      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event, wheelPoint);
       if (!targetEl) {
         targetEl = state.document.body || state.document.documentElement || state.document;
       }
@@ -6063,6 +6626,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomSetViewport(state, queryArgs);
       case "setMediaType":
         return queryDomSetMediaType(state, queryArgs);
+      case "setScriptExecutionDisabled": {
+        const nextDisabled = queryArgs.disabled === true;
+        const wasDisabled = state.scriptExecutionDisabled;
+        state.scriptExecutionDisabled = nextDisabled;
+        if (wasDisabled && !nextDisabled) {
+          resetInlineHandlerHydration();
+          resumePausedIntervals();
+        }
+        return {
+          ok: true,
+          disabled: state.scriptExecutionDisabled,
+        } satisfies QueryDomResult<"setScriptExecutionDisabled">;
+      }
       case "setSuppressBackgrounds":
         return queryDomSetSuppressBackgrounds(queryArgs);
       case "awaitPendingResources":
@@ -6915,7 +7491,6 @@ function finishQueryDomRecordScene(
   const { internalState, paint } = context;
   const { scene } = rendered;
   const { inkIds, inkNow, pinnedNow } = context.partialPlan;
-  const { allowPartial, allowScrollShift, scrolled } = context;
   const outSeq = getInternalState().mutationSeq | 0;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
@@ -6930,7 +7505,7 @@ function finishQueryDomRecordScene(
     else inkRects.delete(id);
   }
   pinnedAtRecord =
-    allowPartial && allowScrollShift && scrolled
+    !context.hasClip && context.allowPartial && context.allowScrollShift
       ? (pinnedNow ?? readPinnedRects(paint))
       : undefined;
   state.lastRecordScrollX = state.scrollX;
@@ -7495,6 +8070,10 @@ function resolveLayoutViewport(
   }
 }
 
+function readDevicePixelRatio(ratio: unknown): number {
+  return typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+}
+
 function queryDomSetViewport(
   pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
@@ -7527,12 +8106,12 @@ function queryDomSetViewport(
     const internalState = getInternalState();
     internalState.viewportW = viewportWidth;
     internalState.viewportH = viewportHeight;
-    const ratio = queryArgs?.deviceScaleFactor;
-    internalState.devicePixelRatio =
-      typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+    internalState.devicePixelRatio = readDevicePixelRatio(queryArgs?.deviceScaleFactor);
   } catch {}
   try {
-    pageState.dom.setViewport(viewportWidth, viewportHeight);
+    if (dimsChanged) {
+      pageState.dom.setViewport(viewportWidth, viewportHeight);
+    }
     setScrollOffset(state.scrollX, state.scrollY);
     return {
       ok: true,
@@ -7866,7 +8445,7 @@ async function drainPendingImages(
       });
     }
     waited = true;
-    await nativeSleep(IMAGE_DRAIN_POLL_INTERVAL_MS);
+    await waitForResourceSettleOrTimeout(IMAGE_DRAIN_POLL_INTERVAL_MS);
   }
   return {
     waited,

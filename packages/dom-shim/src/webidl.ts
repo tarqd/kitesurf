@@ -50,6 +50,8 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) 
       typeof Reflect.get(v, "nodeType") === "number");
 }
 
+export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
+
 function brandWrapOp(
   fn: Function,
   required: number | undefined,
@@ -388,5 +390,64 @@ export function finalizeGeneratedInterfaces(
         configurable: true,
       });
     }
+  }
+}
+
+export const CHILD_NODE_METHODS: readonly string[] = ["before", "after", "replaceWith", "remove"];
+export const PARENT_NODE_METHODS: readonly string[] = ["append", "prepend", "replaceChildren"];
+
+/** Copies mixin descriptors from a shared prototype onto an interface as own properties. */
+export function installAsOwn(
+  target: { readonly prototype: object } | null | undefined,
+  sourceProto: object | null | undefined,
+  names: readonly string[],
+): void {
+  if (!target || !target.prototype || !sourceProto) return;
+  for (const name of names) {
+    if (Object.prototype.hasOwnProperty.call(target.prototype, name)) {
+      const existing = Object.getOwnPropertyDescriptor(target.prototype, name);
+      if (existing && existing.enumerable === false && existing.configurable !== false) {
+        try {
+          Object.defineProperty(target.prototype, name, { ...existing, enumerable: true });
+        } catch {}
+      }
+      continue;
+    }
+    const desc = Object.getOwnPropertyDescriptor(sourceProto, name);
+    if (!desc) continue;
+    try {
+      const newDesc: PropertyDescriptor = {
+        configurable: true,
+        enumerable: true,
+      };
+      if (desc.get || desc.set) {
+        newDesc.get = desc.get;
+        newDesc.set = desc.set;
+      } else if (typeof desc.value === "function" && isBrandWrapped(desc.value)) {
+        const sourceFn = desc.value as Function;
+        const forward = function (this: unknown) {
+          // eslint-disable-next-line prefer-rest-params
+          return sourceFn.apply(this, arguments);
+        };
+        Object.defineProperty(forward, "name", {
+          value: sourceFn.name,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(forward, "length", {
+          value: sourceFn.length,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        newDesc.value = forward;
+        newDesc.writable = true;
+      } else {
+        newDesc.value = desc.value;
+        newDesc.writable = true;
+      }
+      Object.defineProperty(target.prototype, name, newDesc);
+    } catch {}
   }
 }

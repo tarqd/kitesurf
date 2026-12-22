@@ -66,7 +66,7 @@ fn utf8_source_parses_like_the_string_source() {
     let source = "<!DOCTYPE html><p>é</p>";
     let doctype_end = "<!DOCTYPE html>".len();
     let spliced = DomHandle::new_utf8(
-        source.as_bytes(),
+        source.as_bytes().to_vec(),
         doctype_end,
         "<!--marker-->",
         url,
@@ -78,13 +78,19 @@ fn utf8_source_parses_like_the_string_source() {
 
     let plain = DomHandle::new(source, url);
     assert_eq!(
-        DomHandle::new_utf8(source.as_bytes(), 0, "", url, None, None).outer_html(0),
+        DomHandle::new_utf8(source.as_bytes().to_vec(), 0, "", url, None, None).outer_html(0),
         plain.outer_html(0)
     );
     // An offset inside "é" is not a char boundary, so nothing is spliced in.
     let inside = source.find('é').expect("source has é") + 1;
-    let unspliced =
-        DomHandle::new_utf8(source.as_bytes(), inside, "<!--marker-->", url, None, None);
+    let unspliced = DomHandle::new_utf8(
+        source.as_bytes().to_vec(),
+        inside,
+        "<!--marker-->",
+        url,
+        None,
+        None,
+    );
     assert_eq!(unspliced.outer_html(0), plain.outer_html(0));
 }
 
@@ -152,7 +158,7 @@ fn drain(mut bytes: OuterHtmlBytes, max: usize) -> String {
             break;
         }
         assert!(chunk.len() <= max);
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(chunk);
     }
     assert_eq!(out.len(), bytes.byte_length());
     assert!(bytes.next_chunk(max).is_empty());
@@ -204,7 +210,7 @@ fn drain_stream(
             break;
         }
         assert!(chunk.len() <= max);
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(chunk);
     }
     assert!(stream.next_chunk(dom, max).is_empty());
     (out, stream.byte_length())
@@ -540,4 +546,36 @@ fn forgets_a_template_once_it_is_dropped() {
     // notice that the template is gone.
     assert!(dom.set_node_text(element(&dom, "two"), "y"));
     assert!(dom.template_contents.borrow().is_empty());
+}
+
+#[test]
+fn get_html_writes_listed_shadow_roots_as_declarative_templates() {
+    let dom = DomHandle::new(
+        "<body><div id=outer><span>light</span><p id=inner></p></div></body>",
+        "https://example.test/",
+    );
+    let outer = dom.query_selector("#outer").expect("query ok") as u32;
+    let inner = dom.query_selector("#inner").expect("query ok") as u32;
+    let body = dom.query_selector("body").expect("query ok") as u32;
+    let outer_root = u32::try_from(dom.attach_shadow(outer, "open")).expect("outer root");
+    let inner_root = u32::try_from(dom.attach_shadow(inner, "closed")).expect("inner root");
+    assert!(dom.append_child_node(outer_root, dom.create_element("slot")));
+    let bold = dom.create_element("b");
+    assert!(dom.append_child_node(bold, dom.create_text_node("in")));
+    assert!(dom.append_child_node(inner_root, bold));
+
+    assert_eq!(dom.get_html(body, &[], &[], false), dom.inner_html(body));
+    assert_eq!(
+        dom.get_html(body, &[outer_root, inner_root], &[4, 1 | 2 | 8], false),
+        "<div id=\"outer\"><template shadowrootmode=\"open\" shadowrootserializable=\"\">\
+         <slot></slot></template><span>light</span><p id=\"inner\">\
+         <template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\" \
+         shadowrootclonable=\"\"><b>in</b></template></p></div>"
+    );
+    // The element's own shadow root comes first; an unlisted root is left out.
+    assert_eq!(
+        dom.get_html(outer, &[outer_root], &[0], false),
+        "<template shadowrootmode=\"open\"><slot></slot></template>\
+         <span>light</span><p id=\"inner\"></p>"
+    );
 }

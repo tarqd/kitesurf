@@ -54,12 +54,14 @@ export interface KitesurfInternalState {
         domIndex?: number,
         bodyKey?: string,
         rawSrc?: string,
+        nodeId?: number,
       ) => void)
     | null;
   currentScriptSrc: string | undefined;
   currentScriptRawSrc?: string | undefined;
   currentScriptDomIndex?: number | undefined;
   currentScriptBodyKey?: string | undefined;
+  currentScriptNodeId?: number | undefined;
 
   endClassicScript: (() => Promise<void>) | null;
   // Reports a caught script error to the Runtime.exceptionThrown buffer. The classic bundle
@@ -82,9 +84,17 @@ export interface KitesurfInternalState {
 
   afterIframeSrcChange: ((iframeEl: unknown) => void) | null;
 
+  // Starts a <track> load when the element joins the document; installed by dom-shim.
+  afterTrackInsert: ((trackEl: unknown) => void) | null;
+
+  // Fetches a <track> resource's text; installed by page-script.
+  fetchTextTrack: ((url: string) => Promise<string | null>) | null;
+
   navigateIframe: ((iframeEl: unknown, url: string, post?: IframePost) => void) | null;
 
   markNative: ((fn: unknown, name: string) => void) | null;
+
+  markNativeSource: ((fn: unknown) => void) | null;
 
   markRenamed: ((fn: unknown, internal: string, name: string) => void) | null;
 
@@ -161,8 +171,11 @@ export function createInternalState(): KitesurfInternalState {
     afterIframeRemove: null,
     afterScriptInsert: null,
     afterIframeSrcChange: null,
+    afterTrackInsert: null,
+    fetchTextTrack: null,
     navigateIframe: null,
     markNative: null,
+    markNativeSource: null,
     markRenamed: null,
     viewportW: DEFAULT_VIEWPORT_WIDTH_PX,
     viewportH: DEFAULT_VIEWPORT_HEIGHT_PX,
@@ -224,6 +237,13 @@ export interface KitesurfInternals {
   // The running animation frame's timestamp, in epoch ms, until the frame's task ends.
   // Document timelines read it so they agree with the rAF callbacks' timestamp.
   animationFrameTimeMs?: number;
+  // Epoch ms that performance.now() counts from, set when the performance timeline installs.
+  // rAF callbacks and document timelines subtract it so all three share one clock.
+  pageTimeOriginMs?: number;
+  // Called after a node's child list is replaced. dom-shim rebuilds the document's adopted
+  // stylesheet mirrors when the replaced node was <body> or the root element.
+  documentChildrenReplaced?: (node: unknown) => void;
+  documentRootChildrenChanged?: (node: unknown, removed?: unknown) => void;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)
@@ -271,6 +291,12 @@ export interface KitesurfInternals {
     call1(fn: Function, thisArg: unknown, a0: unknown): unknown;
     call2(fn: Function, thisArg: unknown, a0: unknown, a1: unknown): unknown;
     call3(fn: Function, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown;
+    // Unboxed WeakMap<object, number> read: -1 for a miss, so the value crosses as a raw f64
+    // instead of a boxed number the wasm glue has to unbox.
+    wmGet(map: WeakMap<object, number>, key: object): number;
+    // The matching write: the number crosses as a raw f64 argument, so a store allocates no
+    // boxed value and returns no second externref for the map.
+    wmSet(map: WeakMap<object, number>, key: object, val: number): void;
   };
   // A baked module's V8 namespace, so boa reuses it instead of fetching. A JSON request only
   // resolves a record the navigate baked as JSON; anything else falls through to the gate.

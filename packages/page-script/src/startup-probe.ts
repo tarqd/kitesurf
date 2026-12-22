@@ -12,16 +12,19 @@ import {
   resourceDrainQuietTurns as startupResourceDrainQuietTurns,
   hasClassicAsync as startupHasClassicAsync,
   insertedBaked as startupInsertedBaked,
+  hasPreNav as startupHasPreNav,
   hasClassicRegular as startupHasClassicRegular,
   hasHtml as startupHasHtml,
   htmlLength as startupHtmlLength,
   moduleScriptCount as startupModuleScriptCount,
   moduleScriptUrls as startupModuleScriptUrls,
+  moduleLoadErrors as startupModuleLoadErrors,
   jsonModuleUrls as startupJsonModuleUrls,
   cookies as startupCookies,
   pixelFree as startupPixelFree,
   fontDefer as startupFontDefer,
   fontProfile as startupFontProfile,
+  inlinedFonts as startupInlinedFonts,
   scriptDescriptors as startupScriptDescriptors,
   url as startupUrl,
   userAgent as startupUserAgent,
@@ -34,32 +37,30 @@ import wasmModule from "./core_bg.wasm";
 import { ksInternals } from "./internals.ts";
 
 let coreWasmMemory: WebAssembly.Memory | null = null;
+const memprofImports = ksInternals.memprofImports;
 const OriginalWebAssemblyInstance = WebAssembly.Instance;
-// FFI: observe wasm-bindgen init for memprof imports and core-memory capture.
-const trackedInstance = new Proxy(OriginalWebAssemblyInstance, {
-  construct(target, argumentsList) {
-    const imports: unknown = argumentsList[1];
-    if (
-      imports &&
-      (typeof imports === "object" || typeof imports === "function") &&
-      ksInternals.memprofImports
-    ) {
-      Object.assign(imports, { wmprof: ksInternals.memprofImports });
-    }
-    const instance = Reflect.construct(target, argumentsList);
-    if (
-      instance instanceof OriginalWebAssemblyInstance &&
-      instance.exports &&
-      instance.exports.memory instanceof WebAssembly.Memory
-    ) {
-      coreWasmMemory = instance.exports.memory;
-    }
-    return instance;
-  },
-});
-Object.assign(WebAssembly, { Instance: trackedInstance });
-
-initSync({ module: wasmModule });
+if (memprofImports) {
+  // FFI: inject memprof imports during wasm-bindgen instantiation.
+  Object.assign(WebAssembly, {
+    Instance: new Proxy(OriginalWebAssemblyInstance, {
+      construct(target, argumentsList) {
+        const imports: unknown = argumentsList[1];
+        if (imports && (typeof imports === "object" || typeof imports === "function")) {
+          Object.assign(imports, { wmprof: memprofImports });
+        }
+        return Reflect.construct(target, argumentsList);
+      },
+    }),
+  });
+}
+const wasmExports: unknown = initSync({ module: wasmModule });
+if (memprofImports) {
+  Object.assign(WebAssembly, { Instance: OriginalWebAssemblyInstance });
+}
+if (typeof wasmExports === "object" && wasmExports !== null && "memory" in wasmExports) {
+  const mem: unknown = Reflect.get(wasmExports, "memory");
+  if (mem instanceof WebAssembly.Memory) coreWasmMemory = mem;
+}
 // One V8 object per bridged descriptor instead of four Reflect.set crossings. A
 // null-rooted class prototype keeps a page's Object.prototype.get out, and the map fast.
 class DataDesc {
@@ -92,7 +93,6 @@ ks_bridge_install_desc_helpers(
   (value, flags) => new DataDesc(value, flags),
   (get, set, flags) => new AccessorDesc(get, set, flags),
 );
-Object.assign(WebAssembly, { Instance: OriginalWebAssemblyInstance });
 
 const coreWasmInitialBytes = getCoreWasmMemoryBytes();
 
@@ -113,11 +113,14 @@ export {
   startupPixelFree,
   startupFontDefer,
   startupFontProfile,
+  startupInlinedFonts,
   startupHasClassicAsync,
   startupInsertedBaked,
+  startupHasPreNav,
   startupHasClassicRegular,
   startupModuleScriptCount,
   startupModuleScriptUrls,
+  startupModuleLoadErrors,
   startupJsonModuleUrls,
   startupScriptDescriptors,
   startupUrl,
@@ -146,25 +149,13 @@ export const startupInputSnapshot = {
           kind: descriptor.kind,
           defer: descriptor.defer,
           async: descriptor.async,
-          bodyLen: typeof descriptor.body === "string" ? descriptor.body.length : 0,
+          bodyLen: descriptor.bodyLength ?? 0,
           prefetchedLen: descriptor.prefetchedLength ?? 0,
           prefetchError: descriptor.prefetchError || null,
         }))
     : [],
 };
 
-let dynamicImport: ((spec: string) => Promise<Record<string, unknown>>) | null = null;
-
-try {
-  const AsyncFunctionConstructor = (async () => {}).constructor as new (
-    ...args: string[]
-  ) => (spec: string) => Promise<Record<string, unknown>>;
-  dynamicImport = new AsyncFunctionConstructor("spec", "return await import(spec);");
-} catch {
-  dynamicImport = null;
-}
-
 export function importModule(spec: string): Promise<Record<string, unknown>> {
-  if (!dynamicImport) throw new TypeError("dynamic import() is unavailable");
-  return dynamicImport(spec);
+  return import(spec) as Promise<Record<string, unknown>>;
 }

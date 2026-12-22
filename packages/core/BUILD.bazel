@@ -18,6 +18,17 @@ cargo_toml_env_vars(
     visibility = ["//packages/renderer-core:__pkg__"],
 )
 
+# Scope each probe to its own Wasm graph. The crate-universe prefix matches Boa
+# dependencies without rebuilding the unrelated renderer dependencies with probes.
+[
+    platform(
+        name = cfg,
+        flags = ["--@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__boa_@--cfg=" + cfg],
+        parents = ["//bazel/rust:wasm32_unwind"],
+    )
+    for cfg in ["ks_boa_counts", "ks_boa_phases"]
+]
+
 [
     rust_shared_library(
         name = name,
@@ -25,20 +36,23 @@ cargo_toml_env_vars(
         aliases = aliases(),
         # Omit `pdf` here: PDF rasterization lives in `renderer-core` (and `core_test` enables `pdf`).
         crate_features = ["blitz", "console_error_panic_hook"],
-        crate_name = "kitesurf_core",
+        crate_name = "kitesurf_core" if not cfg else name,
         crate_root = "src/lib.rs",
         edition = "2021",
         platform = platform,
         proc_macro_deps = all_crate_deps(proc_macro = True),
         rustc_env_files = [":cargo_env"],
-        rustc_flags = ["--crate-type=rlib"],
+        rustc_flags = ["--crate-type=rlib"] + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
-        deps = all_crate_deps(normal = True),
+        deps = all_crate_deps(normal = True) + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
     )
-    for name, platform in [
-        ("kitesurf_core", "//bazel/rust:wasm32_unwind"),
-        ("kitesurf_core_memprof", "//bazel/rust:wasm32_memprof"),
+    for name, platform, cfg in [
+        ("kitesurf_core", "//bazel/rust:wasm32_unwind", ""),
+        ("kitesurf_core_hotpath", "//bazel/rust:wasm32_unwind", "hotpath_wasm"),
+        ("kitesurf_core_memprof", "//bazel/rust:wasm32_memprof", ""),
+        ("kitesurf_core_counts", ":ks_boa_counts", "ks_boa_counts"),
+        ("kitesurf_core_phases", ":ks_boa_phases", "ks_boa_phases"),
     ]
 ]
 
@@ -51,6 +65,7 @@ filegroup(
         "src/paint/scene_decode.rs",
         "src/paint/scene_record.rs",
         "src/paint/scene_replay.rs",
+        "src/paint/png_fast.rs",
         "src/paint/screenshot.rs",
     ],
     visibility = ["//packages/renderer-core:__pkg__"],
@@ -146,7 +161,7 @@ rust_test(
 
 rust_test(
     name = "taffy_test",
-    crate = "@crates__taffy-0.16.0//:taffy",
+    crate = "@crates__taffy-0.16.1//:taffy",
     # rust_test does not inherit the library's features. taffy_tree adds the TaffyTree that the
     # patch series' regression tests lay their cases out in.
     crate_features = [
@@ -169,19 +184,19 @@ rust_test(
 
 rust_test(
     name = "vello_common_test",
-    crate = "@crates__vello_common-0.4.0//:vello_common",
+    crate = "@crates__vello_common-0.5.0//:vello_common",
     # rust_test does not inherit the library's features, and the crate needs std or libm.
     crate_features = ["std"],
 )
 
 rust_test(
     name = "anyrender_vello_cpu_test",
-    crate = "@crates__anyrender_vello_cpu-0.19.0//:anyrender_vello_cpu",
+    crate = "@crates__anyrender_vello_cpu-0.20.0//:anyrender_vello_cpu",
 )
 
 build_test(
     name = "vello_cpu_fallback_test",
-    targets = ["@crates__vello_cpu-0.4.0//:vello_cpu_fallback"],
+    targets = ["@crates__vello_cpu-0.5.0//:vello_cpu_fallback"],
 )
 
 test_suite(
@@ -209,6 +224,7 @@ filegroup(
         "src/paint/scene_decode.rs",
         "src/paint/scene_record.rs",
         "src/paint/scene_replay.rs",
+        "src/paint/png_fast.rs",
         "src/paint/screenshot.rs",
         "src/tty/grid.rs",
     ],

@@ -6,12 +6,15 @@
 
 mod background_clip_text;
 mod box_shadow_blur_accuracy;
+mod canvas2d_text_and_metrics;
+mod canvas2d_wpt_pixels;
 mod canvas_draw_sources;
 mod clip_path_shapes;
 mod counter_damage_gate;
 mod css_filters;
 mod damaged_subtree_skip;
 mod glyph_cache_panic;
+mod gradient_interpolation;
 mod ink_rect;
 mod inline_block_border;
 mod inline_span_background;
@@ -26,6 +29,7 @@ mod repeated_svg_background_budget;
 mod scene_determinism;
 mod svg_geometry_properties;
 mod svg_mutation_resnapshot;
+mod svg_pattern_fallbacks;
 mod svg_sprite_use;
 mod svg_view_fragment;
 mod svg_zero_viewbox;

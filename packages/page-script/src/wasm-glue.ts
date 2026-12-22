@@ -10,6 +10,9 @@ export declare function initSync(opts: { module: WebAssembly.Module }): unknown;
 
 export declare function ks_eval(src: string, awaitPromise: boolean): Promise<string>;
 
+/** The literal URLs a classic worker script passes to importScripts, found with Boa's parser. */
+export declare function ks_import_scripts_literals(src: string): string[];
+
 export declare function ks_eval_cdp(
   src: string,
   awaitPromise: boolean,
@@ -68,7 +71,8 @@ export declare function ks_bridge_install_desc_helpers(
 ): void;
 // O(1) gate for the above: false until the page mints its first wrapper.
 export declare function ks_bridge_ever_minted(): boolean;
-export { DomHandle } from "../../core/pkg/kitesurf_core";
+export declare function ks_snapshot_v8_intrinsics(): void;
+export { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 
 export declare function ks_parse_stylesheet_structured(css: string): {
   rules: Array<{

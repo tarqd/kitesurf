@@ -38,6 +38,9 @@ export interface PageScriptState {
   /** The committed document's active iframe sandbox restrictions. */
   sandbox: SandboxRestrictions;
 
+  /** Whether page script execution is disabled via Emulation.setScriptExecutionDisabled. */
+  scriptExecutionDisabled: boolean;
+
   /** The committed origins of this document's ancestors, nearest first. */
   ancestorOrigins: CommittedOrigin[];
 
@@ -108,9 +111,8 @@ export const ksGlobal = globalThis as ShimGlobal;
 // so reads are `unknown` and need narrowing.
 export const ksGlobalByKey: Record<PropertyKey, unknown> = globalThis;
 
-// A local workerd with V8's --expose-gc gives every isolate gc() for the engine's sake
-// (engine/src/eval/retired-worker-gc.ts). workerd makes it non-configurable, so pages and their
-// workers get it as undefined instead.
+// A workerd started with V8's --expose-gc, which MINIFLARE_WORKERD_V8_FLAGS can still pass, gives
+// every isolate gc(). workerd makes it non-configurable, so pages and their workers get undefined.
 if (Object.getOwnPropertyDescriptor(globalThis, "gc")?.writable)
   Reflect.set(globalThis, "gc", undefined);
 
@@ -142,6 +144,7 @@ export const state: PageScriptState = {
   documentUrl: "",
   documentOrigin: "",
   sandbox: SANDBOX_ALLOW_ALL,
+  scriptExecutionDisabled: false,
   ancestorOrigins: [],
   opaqueOriginId: "",
   sourceDoctype: null,

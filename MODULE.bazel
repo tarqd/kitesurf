@@ -4,12 +4,40 @@ module(name = "kitesurf")
 
 bazel_dep(name = "aspect_rules_js", version = "3.5.1")
 bazel_dep(name = "bazel_lib", version = "3.7.2")
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "rules_nodejs", version = "6.7.7")
+bazel_dep(name = "rules_python", version = "1.7.0")
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "tar.bzl", version = "0.10.4")
+bazel_dep(name = "toolchains_llvm", version = "1.12.0")
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(python_version = "3.11")
+use_repo(python, "python_3_11")
+
+archive_tools = use_extension("@tar.bzl//tar:extensions.bzl", "toolchains")
+use_repo(
+    archive_tools,
+    "bsd_tar_toolchains_darwin_arm64",
+    "bsd_tar_toolchains_linux_amd64",
+    "bsd_tar_toolchains_linux_arm64",
+)
+
+linux_llvm = use_repo_rule("//bazel/cc:llvm.bzl", "linux_llvm")
+linux_llvm(name = "kitesurf_clang_x86_64", cpu = "x86_64")
+linux_llvm(name = "kitesurf_clang_aarch64", cpu = "aarch64")
+
+linux_sysroot = use_repo_rule("//bazel/cc:linux.bzl", "linux_sysroot")
+linux_sysroot(name = "kitesurf_sysroot_x86_64", cpu = "x86_64")
+linux_sysroot(name = "kitesurf_sysroot_aarch64", cpu = "aarch64")
+
+# Expose the same compiler to roots selecting our remote platforms. Toolchain selection
+# stays in the root's .bazelrc so other consumers keep their own defaults.
+linux_cc = use_extension("//bazel/cc:linux.bzl", "linux_cc")
+use_repo(linux_cc, "kitesurf_llvm_x86_64", "kitesurf_llvm_aarch64")
 
 # Patched registry crates are downloaded and patched by Bazel rather than copied from Cargo paths.
 single_version_override(
@@ -105,34 +133,44 @@ cargo_workspaces.patched(
     manifest = "//:Cargo.toml",
     patches_marker = "//scripts:patches/README.md",
     sha256 = {
-        "anyrender-0.15.1": "47168b0b0e956ae636a62e1637622d425a846b24dfa941d36e93332e335fadf9",
-        "anyrender_vello_cpu-0.19.0":
-            "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
-        "blitz-dom-0.3.0-beta.5":
-            "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
-        "blitz-html-0.3.0-beta.5":
-            "7dd644c32a7a8ca1086178d4f71c62f22e8dd18c44f20f02fc6b0fc3986401a4",
-        "blitz-paint-0.3.0-beta.5":
-            "fdcf757ca9b72ebcec2ef488c42a40b1cf54bebd66e440789cc799f9c7dfc7cf",
-        "blitz-traits-0.3.0-beta.5":
-            "42a95f0871911e7c5fc69b7b11d3bf4ed2e02336dfc9292c5bd03fbafa086a40",
+        "anyrender-0.16.0": "ead7ef659da41a3b57213b8600e3761ab8f92a009111e1178702ce8671d812fe",
+        "anyrender_vello_cpu-0.20.0":
+            "fd9b8ee302a2072fddb9c45ffc891e9acf1fae75dab4734c4a4b4f4cb4b6ff0f",
+        "blitz-dom-0.3.0-beta.7":
+            "6ea79505496cf8419bf0e6709dbc7fc6a937d8740f432bb0f6f861e09cda4182",
+        "blitz-html-0.3.0-beta.7":
+            "87cd3cd98dcd00d8361dbd4880d216ac5a762e0f6fd1dbce1d037448984226ef",
+        "blitz-paint-0.3.0-beta.7":
+            "3e2899b9d1f52a9e96654b14b81a7ccef6cd8ba7a7d2b1e878ca1d8ca5bcb324",
+        "blitz-traits-0.3.0-beta.7":
+            "b07bc550cfc2fd2adfef0099f5b9d2e188337ae94b3ad0ef479d5e868020223c",
         "boa_ast-0.22.0": "9221b0a090572b4a118b46c5874c0781fe4bc9546b85f0a615b8bfb609ca4ed7",
         "boa_engine-0.22.0": "5d6aaf7fdc4299df68adb67e1a5440a51d34630a1f5271b9698fd74bc97b60d9",
         "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
         "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
         "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
+        "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
+        "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
+        "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
         "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
-        "parley-0.13.0": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
-        "parley_engine-0.13.0": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
+        "parley-0.14.0": "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73",
+        "parley_engine-0.14.0": "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9",
         "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
         "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
-        "stylo-0.24.0": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
-        "stylo_taffy-0.3.0-beta.5":
-            "5ad348de489201b4faeb6dd8c865103e70ba8684fee81658bd95eb093db34fb0",
-        "taffy-0.16.0": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
-        "usvg-0.50.0": "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
-        "vello_common-0.4.0": "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166",
-        "vello_cpu-0.4.0": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",
+        "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
+        "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
+        "stylo_taffy-0.3.0-beta.7":
+            "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
+        "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+        "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
+        "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
+        "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
+        "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+        "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
+        "wasm-bindgen-cli-support-0.2.130":
+            "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
+        "wasm-bindgen-macro-support-0.2.130":
+            "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a",
     },
 )
 cargo_workspaces.workspace(
@@ -150,6 +188,11 @@ cargo_workspaces.workspace(
     lockfile = "//:Cargo.lock",
     members = {"packages/scene-host-wasm": "//packages/scene-host-wasm:Cargo.toml"},
 )
+cargo_workspaces.workspace(
+    name = "cargo_ws_wasm_bindgen",
+    lockfile = "//:Cargo.lock",
+    members = {"scripts/wasm-bindgen": "//scripts/wasm-bindgen:Cargo.toml"},
+)
 cargo_workspaces.standalone(
     name = "cargo_ws_memprof",
     lockfile = "//scripts/memprof-rewriter:Cargo.lock",
@@ -162,13 +205,20 @@ cargo_workspaces.vendor(
     name = "cargo_vendor",
     lockfile = "//:Cargo.lock",
 )
+cargo_workspaces.boa_tester(
+    name = "boa_tester",
+    revision = "337a3668a0dc86dd401ea20906e782249a64a228",
+    sha256 = "af7132a18b78846b23ac0b4de62251016415fefd948faacdd9d713b0e61195fd",
+)
 use_repo(
     cargo_workspaces,
+    "boa_tester",
     "cargo_vendor",
     "cargo_ws_memprof",
     "cargo_ws_core",
     "cargo_ws_renderer",
     "cargo_ws_scene_host",
+    "cargo_ws_wasm_bindgen",
 )
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
@@ -197,6 +247,14 @@ crate.from_cargo(
     supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
 )
 crate.from_cargo(
+    name = "crates_wasm_bindgen",
+    cargo_lockfile = "@cargo_ws_wasm_bindgen//:Cargo.lock",
+    host_tools = "@rust_tools",
+    manifests = ["@cargo_ws_wasm_bindgen//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = RUST_HOST_TRIPLES,
+)
+crate.from_cargo(
     name = "crates_memprof",
     cargo_lockfile = "@cargo_ws_memprof//:Cargo.lock",
     host_tools = "@rust_tools",
@@ -213,6 +271,14 @@ crate.from_cargo(
     supported_platform_triples = RUST_HOST_TRIPLES,
 )
 crate.from_cargo(
+    name = "crates_hotpath",
+    cargo_lockfile = "//scripts/hotpath:Cargo.lock",
+    host_tools = "@rust_tools",
+    manifests = ["//scripts/hotpath:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = RUST_HOST_TRIPLES,
+)
+crate.from_cargo(
     name = "crates_rust_check",
     cargo_lockfile = "//scripts/lint/rust-check:Cargo.lock",
     host_tools = "@rust_tools",
@@ -221,6 +287,12 @@ crate.from_cargo(
     supported_platform_triples = RUST_HOST_TRIPLES,
 )
 
+crate.annotation(
+    crate = "hotpath",
+    patch_args = ["-p1"],
+    patches = ["//scripts/hotpath:external-timing.patch"],
+    repositories = ["crates_hotpath"],
+)
 crate.annotation(
     crate = "write-fonts",
     repositories = [
@@ -233,8 +305,12 @@ crate.annotation(
     ],
 )
 crate.annotation(
-    build_script_env = {"PYTHON3": "/usr/bin/python3"},
+    # Stylo runs its generator on the executor, including when the crate targets wasm32.
+    # The interpreter needs its standard library beside it inside the sandbox.
+    build_script_env = {"PYTHON3": "$(execpath @python_3_11//:python3)"},
+    build_script_tools = ["@python_3_11//:python3", "@python_3_11//:files"],
     crate = "stylo",
+    label_injections = {"@python_3_11": "@python_3_11"},
     repositories = ["crates"],
 )
 crate.annotation(
@@ -272,16 +348,27 @@ rust_library(
     crate = "slotmap",
     repositories = ["crates"],
 )
-use_repo(crate, "crates", "crates_cli", "crates_memprof", "crates_renderer", "crates_rust_check", "crates_scene_host")
 use_repo(
     crate,
-    "crates__anyrender_vello_cpu-0.19.0",
+    "crates",
+    "crates_cli",
+    "crates_hotpath",
+    "crates_memprof",
+    "crates_renderer",
+    "crates_rust_check",
+    "crates_scene_host",
+    "crates_wasm_bindgen",
+)
+use_repo(
+    crate,
+    "crates__anyrender_vello_cpu-0.20.0",
+    "crates_hotpath__hotpath-macros-0.34.0",
     "crates__boa_gc-0.22.0",
     "crates__boa_interner-0.22.0",
     "crates__slotmap-1.1.1",
-    "crates__taffy-0.16.0",
-    "crates__vello_common-0.4.0",
-    "crates__vello_cpu-0.4.0",
+    "crates__taffy-0.16.1",
+    "crates__vello_common-0.5.0",
+    "crates__vello_cpu-0.5.0",
 )
 
 wasm_std_repo = use_repo_rule("//bazel/rust:repos.bzl", "wasm_std_repo")
@@ -348,38 +435,145 @@ allow_list_specs(
     tests = "//:tests/pw-tests.json",
 )
 
+deb = use_repo_rule("//bazel:deb.bzl", "deb")
+deb(
+    name = "busybox_linux_x86_64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b10_amd64.deb",
+        "https://snapshot.debian.org/file/afa4329aa936ba0a192a252fd84058155fed21ee",
+    ],
+    sha256 = "70bc72272e4bd964482eda7414864ba307c0aabc703977d7c5a37f140e710d00",
+    files = ["usr/bin/busybox"],
+)
+deb(
+    name = "busybox_linux_aarch64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b10_arm64.deb",
+        "https://snapshot.debian.org/file/b2b9059c9d3f821f8c696ba490ea3ca5fb5244e4",
+    ],
+    sha256 = "f907596aa4d8756d0cf26295b59cdbed56b30710ebab4b98bca3fa4e793ca19c",
+    files = ["usr/bin/busybox"],
+)
+
+deb(
+    name = "nss_linux_x86_64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/n/nss-wrapper/libnss-wrapper_1.1.12-1_amd64.deb",
+        "https://snapshot.debian.org/file/84c5f5dc62dcbb531457ef1ffa770e20539330b8",
+    ],
+    sha256 = "8bdc077d4f69f152da4ebd75f3a60ecbfa7e449e7a73915f11f269699aee4163",
+    files = ["usr/lib/x86_64-linux-gnu/libnss_wrapper.so"],
+)
+deb(
+    name = "nss_linux_aarch64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/n/nss-wrapper/libnss-wrapper_1.1.12-1_arm64.deb",
+        "https://snapshot.debian.org/file/1c9b554d040b679c70e68a9cb9b2f5c0382e48a1",
+    ],
+    sha256 = "43a5aebe359f29c25c51c9383d83f9d25daedfe577925de445dd597e599198a8",
+    files = ["usr/lib/aarch64-linux-gnu/libnss_wrapper.so"],
+)
+
+deb(
+    name = "git_zlib_linux_x86_64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",
+        "https://snapshot.debian.org/file/d2eca18b98f94b9179c90e09da4760a27ad1e107",
+    ],
+    sha256 = "8c27c342230503b73dfde629642c3b352e87b554e06d60cf58772f236a305ceb",
+    files = ["usr/lib/x86_64-linux-gnu/libz.so.1.3.1"],
+)
+deb(
+    name = "git_zlib_linux_aarch64",
+    urls = [
+        "https://deb.debian.org/debian/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb",
+        "https://snapshot.debian.org/file/3ba1e9072e91c9d9034c778b94c58e40047ac566",
+    ],
+    sha256 = "0e41b3d7ad8ad7fcd36dd4d61ca91a70018478fc4af652e044f4be770784ddff",
+    files = ["usr/lib/aarch64-linux-gnu/libz.so.1.3.1"],
+)
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+http_file(
+    name = "test262",
+    sha256 = "9f5bf6a72c364907963e73bd8604f8c51d070f0749a3ab455750dd7394f6674c",
+    urls = ["https://codeload.github.com/tc39/test262/tar.gz/d86b2294eb0a17eaa281ff12c73c473ec864c72f"],
+)
+
+wpt = use_repo_rule("//bazel:wpt.bzl", "wpt")
+wpt(name = "wpt_corpus", pin = "//:tests/wpt-revision.json")
+
+browser_sources = use_repo_rule("//bazel:browser_sources.bzl", "browser_sources")
+
+browser_sources(
+    name = "puppeteer_sources",
+    project = "puppeteer/puppeteer",
+    revision = "a207faf527ce4305b33a6c0f9706b090c21c115e",
+    sha256 = "91f0563bee18cca4a69cace959fd1cc8bdfa1bfc04940436202226e2689f9861",
+    # puppeteer-v25.16.0's lock omits the checksum of Mocha's nested dependency.
+    # Don't let npm resolve this one from the registry during the build.
+    integrities = {
+        "strip-json-comments@5.0.3": "sha512-1tB5mhVo7U+ETBKNf92xT4hrQa3pm0MZ0PQvuDnWgAAGHDsfp4lPSpiS6psrSiet87wyGPh9ft6wmhOMQ0hDiw==",
+    },
+)
+
+browser_sources(
+    name = "playwright_sources",
+    project = "microsoft/playwright",
+    revision = "e3950d9c140d007bd52853b45813c6274b24e36f",
+    sha256 = "33616cb05537331c5038e387e70c8a62fd1604162f338b62e0c4132c47647e2d",
+    locks = ["package-lock.json", "tests/playwright-test/stable-test-runner/package-lock.json"],
+)
+
+http_file(
+    name = "browser_npm",
+    urls = ["https://registry.npmjs.org/npm/-/npm-11.19.0.tgz"],
+    sha256 = "31e9770f7dc71119a58509353b27917557aaf0ac9b5ef1a0465ee7d8ec67ae75",
+    downloaded_file_path = "npm.tgz",
+)
+
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
-# One release binary per host; //bazel:wasm_bindgen and //bazel:wasm_opt pick the running host's.
+
+# GitHub Desktop's dugite 3.3.4 pins these in script/embedded-git.json. Fixtures only
+# need local repositories, submodules and file:// transfers, not HTTP or credential helpers.
+GIT_BUILD = """filegroup(
+    name = "fixture_tools",
+    srcs = [
+        "libexec/git-core/git",
+        "libexec/git-core/git-receive-pack",
+        "libexec/git-core/git-sh-i18n",
+        "libexec/git-core/git-sh-i18n--envsubst",
+        "libexec/git-core/git-sh-setup",
+        "libexec/git-core/git-submodule",
+        "libexec/git-core/git-submodule--helper",
+        "libexec/git-core/git-upload-pack",
+    ] + glob(["share/git-core/templates/**"]),
+    visibility = ["//visibility:public"],
+)
+"""
+GIT_RELEASE = "https://github.com/desktop/dugite-native/releases/download/v2.56.1-1/dugite-native-v2.56.1-43cd244-"
+
 http_archive(
-    name = "wasm_bindgen_linux_x86_64",
-    build_file_content = 'exports_files(["wasm-bindgen"])',
-    sha256 = "61d4a7dc85acfa0d2354ccc0b8361928c7e52a746d17f28ebaa795ed3dc1614a",
-    strip_prefix = "wasm-bindgen-0.2.127-x86_64-unknown-linux-musl",
-    url = (
-        "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.127/" +
-        "wasm-bindgen-0.2.127-x86_64-unknown-linux-musl.tar.gz"
-    ),
+    name = "dugite_linux_x86_64",
+    build_file_content = GIT_BUILD,
+    sha256 = "ec5d29407d0cf0a0cbd00bbd89b79a91a8213c03581893fcc5e3709387c9ca19",
+    url = GIT_RELEASE + "ubuntu-x64.tar.gz",
 )
 http_archive(
-    name = "wasm_bindgen_linux_aarch64",
-    build_file_content = 'exports_files(["wasm-bindgen"])',
-    sha256 = "1ce0ebd74e378d989651091f93c917bd7700996945d4c5ce37ec9507f149225c",
-    strip_prefix = "wasm-bindgen-0.2.127-aarch64-unknown-linux-gnu",
-    url = (
-        "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.127/" +
-        "wasm-bindgen-0.2.127-aarch64-unknown-linux-gnu.tar.gz"
-    ),
+    name = "dugite_linux_aarch64",
+    build_file_content = GIT_BUILD,
+    sha256 = "6b6ee4dd181bc513d4a5b63be9ddfd11c629c870a6bcd4fa5485ab9348f6e8be",
+    url = GIT_RELEASE + "ubuntu-arm64.tar.gz",
 )
 http_archive(
-    name = "wasm_bindgen_macos_aarch64",
-    build_file_content = 'exports_files(["wasm-bindgen"])',
-    sha256 = "cd93e691eb5953ace5d8ffce52a20b024077a3dac3e2215b8224136b0efb7585",
-    strip_prefix = "wasm-bindgen-0.2.127-aarch64-apple-darwin",
-    url = (
-        "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.127/" +
-        "wasm-bindgen-0.2.127-aarch64-apple-darwin.tar.gz"
-    ),
+    name = "dugite_macos_aarch64",
+    build_file_content = GIT_BUILD,
+    sha256 = "50d3cc0c2370304a137f52083912607b458fd05b2e1fed323379a8d264b5582a",
+    url = GIT_RELEASE + "macOS-arm64.tar.gz",
 )
+
+# One release binary per host; //bazel:wasm_opt picks the running host's. wasm-bindgen is built
+# from source instead (//scripts/wasm-bindgen), with the vendor-patched CLI support crate.
 http_archive(
     name = "binaryen_linux_x86_64",
     build_file_content = 'exports_files(glob(["bin/wasm-opt", "lib/*"]))',
@@ -546,7 +740,6 @@ bazelflare_profiles.profile(
 bazelflare_profiles.profile(
     name = "wpt",
     exec_properties = {
-        "container-image": "wpt-ed5a113c",  # bakes tests/wpt-revision.json's corpus at /opt/wpt
         "idle-ms": "60000",
         "instance": "standard-4",
         "max-vcpu": "1000",
@@ -556,7 +749,6 @@ bazelflare_profiles.profile(
 bazelflare_profiles.profile(
     name = "pw",
     exec_properties = {
-        "container-image": "playwright-1.62.0",  # bakes scripts/pw-setup.mjs's PW_TAG at /opt/playwright
         "idle-ms": "60000",
         "instance": "standard-4",
         "max-vcpu": "200",
@@ -566,7 +758,6 @@ bazelflare_profiles.profile(
 bazelflare_profiles.profile(
     name = "pptr",
     exec_properties = {
-        "container-image": "puppeteer-25.16.0",  # bakes scripts/pptr-setup.mjs's PPTR_TAG at /opt/puppeteer
         "idle-ms": "60000",
         "instance": "standard-4",
         "max-vcpu": "200",

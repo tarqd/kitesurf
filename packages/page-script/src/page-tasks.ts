@@ -26,7 +26,7 @@ import {
   yieldToPageTasks,
 } from "./native-scheduling.ts";
 import { ksInternals } from "./internals.ts";
-import { ksGlobal } from "./state.ts";
+import { ksGlobal, state } from "./state.ts";
 import type { ShimWindow } from "./types.ts";
 
 const nativeTimerNow =
@@ -41,6 +41,7 @@ const nativeTimeOrigin =
     : 0;
 
 const rafQueue = new Map<number, (ts: number) => void>();
+const rafQueuedWhileDisabled = new Set<number>();
 let rafNextId = 1;
 let rafTimer: ReturnType<typeof setTimeout> | null = null;
 let activeTimerDeadline: number | undefined;
@@ -117,8 +118,8 @@ let frameTimeClearArmed = false;
 // Web Animations' "update animations and send events" gives the document timelines the frame's
 // timestamp, so they read what rAF callbacks get. A 0 ms timer clears it once the frame's task and
 // its microtasks end; outside frames the timelines follow the live clock.
-function publishAnimationFrameTime(frameTimestamp: number): void {
-  ksInternals.animationFrameTimeMs = nativeTimeOrigin + frameTimestamp;
+function publishAnimationFrameTime(frameTimeMs: number): void {
+  ksInternals.animationFrameTimeMs = frameTimeMs;
   if (frameTimeClearArmed) return;
   frameTimeClearArmed = true;
   (engineSetTimeout ?? setTimeout)(() => {
@@ -150,7 +151,11 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   const deadline = deadlineMs ?? pumpStartedAt + RAF_PUMP_BUDGET_MS;
   // The clock captured at load: a page that replaces performance.now must not move frame time.
   const frameTimestamp = nativeTimerNow();
-  publishAnimationFrameTime(frameTimestamp);
+  // The timeline keeps the epoch timestamp; rAF callbacks get it rebased on the page clock so
+  // `ts - performance.now()` stays small instead of reading the whole epoch offset.
+  const frameTimeMs = nativeTimeOrigin + frameTimestamp;
+  publishAnimationFrameTime(frameTimeMs);
+  const pageFrameTimestamp = frameTimeMs - (ksInternals.pageTimeOriginMs ?? nativeTimeOrigin);
   let callbacksRun = 0;
   let stoppedByDeadline = false;
   for (let index = 0; index < frameCallbackIds.length; index++) {
@@ -162,8 +167,10 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const callback = rafQueue.get(id);
     if (callback === undefined) continue;
     rafQueue.delete(id);
+    const queuedWhileDisabled = rafQueuedWhileDisabled.delete(id);
+    if (state.scriptExecutionDisabled && !queuedWhileDisabled) continue;
     try {
-      callback(frameTimestamp);
+      callback(pageFrameTimestamp);
       callbacksRun++;
     } catch (error) {
       try {
@@ -173,9 +180,13 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   }
   if (!stoppedByDeadline) {
     const nextFromStart = pumpStartedAt + RAF_FRAME_MS - RAF_FRAME_SLACK_MS;
+    const nextSelfFrame = pumpStartedAt + RAF_FRAME_MS;
     const frameEndedAt = Date.now();
     rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt + RAF_FRAME_MS;
-    if (rafQueue.size > 0) rafNextFrameAt = rafBatchDueAt;
+    // Keep jitter slack for external frame drivers only; self-driven rAF stays on the 16ms cadence.
+    if (rafQueue.size > 0) {
+      rafNextFrameAt = frameEndedAt < nextSelfFrame ? nextSelfFrame : frameEndedAt + RAF_FRAME_MS;
+    }
   }
   recheckIntersectionObservers("frame");
   lastPumpMs = Date.now() - pumpStartedAt;
@@ -191,9 +202,11 @@ interface WheelEntry {
   due: number;
   delay: number;
   repeats: boolean;
+  internal: boolean;
 }
 
 const timerWheel = new Map<number, WheelEntry>();
+const pausedIntervals = new Map<number, WheelEntry>();
 const timerWheelHeap: WheelEntry[] = [];
 let timerWheelWake: number | null = null;
 let timerWheelWakeDue = Infinity;
@@ -378,15 +391,22 @@ function scheduleWheelTimer(
   delayValue: unknown,
   callbackArgs: unknown[],
   repeats: boolean,
+  internal = false,
 ): number {
   const delay = Math.max(0, toTimerLong(delayValue));
-  while (timerWheel.has(timerWheelNextId) || runningTimerIds.has(timerWheelNextId)) {
+  while (
+    timerWheel.has(timerWheelNextId) ||
+    runningTimerIds.has(timerWheelNextId) ||
+    pausedIntervals.has(timerWheelNextId)
+  ) {
     timerWheelNextId =
       timerWheelNextId === MAX_PAGE_TIMER_ID ? FIRST_PAGE_TIMER_ID : timerWheelNextId + 1;
   }
   const id = timerWheelNextId;
   timerWheelNextId = id === MAX_PAGE_TIMER_ID ? FIRST_PAGE_TIMER_ID : id + 1;
   const due = nativeTimerNow() + delay;
+  // Page code cannot run while scripts are disabled, so timers scheduled then originate from CDP
+  // evaluation or engine hooks and must keep running for client automation pollers.
   const timerEntry = {
     id,
     order: timerWheelNextOrder++,
@@ -395,6 +415,7 @@ function scheduleWheelTimer(
     due,
     delay,
     repeats,
+    internal: internal || state.scriptExecutionDisabled,
   };
   timerWheel.set(id, timerEntry);
   pushTimerWheelEntry(timerEntry);
@@ -411,6 +432,7 @@ function scheduleWheelTimer(
 }
 
 function clearWheelTimer(id: number): boolean {
+  if (pausedIntervals.delete(id)) return true;
   if (timerWheel.delete(id)) {
     compactTimerWheelHeap();
     if (timerWheel.size === 0) armTimerWheelWake();
@@ -427,6 +449,7 @@ function coerceWheelCallback(callback: unknown): unknown {
   if (typeof callback !== "string") return callback;
   const source = callback;
   return () => {
+    if (state.scriptExecutionDisabled) return;
     try {
       ksGlobal.eval(source);
     } catch (error) {
@@ -453,7 +476,8 @@ function installTimerWheel(): void {
     clearInterval: nativeClearInterval,
   };
   pageGlobal.setTimeout = (callback: unknown, delay?: unknown, ...callbackArgs: unknown[]) => {
-    if (!isEngineScheduling()) pageTimerSchedules++;
+    const internal = isEngineScheduling();
+    if (!internal) pageTimerSchedules++;
     callback = coerceWheelCallback(callback);
     if (typeof callback !== "function") {
       return nativeSetTimeout(callback as any, delay as any, ...callbackArgs);
@@ -463,10 +487,12 @@ function installTimerWheel(): void {
       delay,
       callbackArgs,
       false,
+      internal,
     );
   };
   pageGlobal.setInterval = (callback: unknown, delay?: unknown, ...callbackArgs: unknown[]) => {
-    if (!isEngineScheduling()) pageTimerSchedules++;
+    const internal = isEngineScheduling();
+    if (!internal) pageTimerSchedules++;
     callback = coerceWheelCallback(callback);
     if (typeof callback !== "function") {
       return nativeSetInterval(callback as any, delay as any, ...callbackArgs);
@@ -476,6 +502,7 @@ function installTimerWheel(): void {
       delay,
       callbackArgs,
       true,
+      internal,
     );
   };
   pageGlobal.clearTimeout = (id: unknown) => {
@@ -534,8 +561,11 @@ export function pumpDueTimers(
   runningTimerIds.add(timerEntry.id);
   const previousTimerDeadline = activeTimerDeadline;
   activeTimerDeadline = deadlineMs ?? previousTimerDeadline;
+  const shouldRun = !state.scriptExecutionDisabled || timerEntry.internal;
   try {
-    timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
+    if (shouldRun) {
+      timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
+    }
   } catch (error) {
     try {
       console.error("[kitesurf] pumped timer threw:", error);
@@ -547,10 +577,14 @@ export function pumpDueTimers(
   runningTimerIds.delete(timerEntry.id);
   const wasCancelled = cancelledTimerIds.delete(timerEntry.id);
   if (timerEntry.repeats && !wasCancelled) {
-    timerEntry.due = nativeTimerNow() + timerEntry.delay;
-    timerEntry.order = timerWheelNextOrder++;
-    timerWheel.set(timerEntry.id, timerEntry);
-    pushTimerWheelEntry(timerEntry);
+    if (shouldRun) {
+      timerEntry.due = nativeTimerNow() + timerEntry.delay;
+      timerEntry.order = timerWheelNextOrder++;
+      timerWheel.set(timerEntry.id, timerEntry);
+      pushTimerWheelEntry(timerEntry);
+    } else {
+      pausedIntervals.set(timerEntry.id, timerEntry);
+    }
   }
   armTimerWheelWake();
   if (timerTaskWaiters.length > 0) {
@@ -559,6 +593,20 @@ export function pumpDueTimers(
     for (const waiter of pendingWaiters) waiter();
   }
   return 1;
+}
+
+export function resumePausedIntervals(): void {
+  if (pausedIntervals.size === 0) return;
+  const now = nativeTimerNow();
+  for (const entry of pausedIntervals.values()) {
+    // Entries enter pausedIntervals only once due, so fire once promptly on resume.
+    entry.due = now;
+    entry.order = timerWheelNextOrder++;
+    timerWheel.set(entry.id, entry);
+    pushTimerWheelEntry(entry);
+  }
+  pausedIntervals.clear();
+  armTimerWheelWake();
 }
 
 const portTasks: Array<() => void> = [];
@@ -718,14 +766,13 @@ export function timerWheelStats(): TimerWheelStats {
 export function installIdleCallbackGlobals(): void {
   if (typeof globalThis.requestIdleCallback !== "function") {
     globalThis.requestIdleCallback = (callback) =>
-      (engineSetTimeout ?? setTimeout)(
-        () =>
-          callback({
-            didTimeout: false,
-            timeRemaining: () => IDLE_CALLBACK_BUDGET_MS,
-          }),
-        0,
-      );
+      (engineSetTimeout ?? setTimeout)(() => {
+        if (state.scriptExecutionDisabled) return;
+        callback({
+          didTimeout: false,
+          timeRemaining: () => IDLE_CALLBACK_BUDGET_MS,
+        });
+      }, 0);
     globalThis.cancelIdleCallback = (id) => (engineClearTimeout ?? clearTimeout)(id);
   }
 }
@@ -748,7 +795,10 @@ export function installPageTaskGlobals(
       },
     });
   }
-  const setTimer: NonNullable<typeof engineSetTimeout> = ksGlobal.setTimeout.bind(globalThis);
+  const setTimer: NonNullable<typeof engineSetTimeout> = (callback, delay, ...callbackArgs) => {
+    if (!isEngineScheduling()) pageTimerSchedules++;
+    return scheduleWheelTimer(callback, delay, callbackArgs, false, true);
+  };
   const clearTimer: NonNullable<typeof engineClearTimeout> = ksGlobal.clearTimeout.bind(globalThis);
   engineSetTimeout = setTimer;
   engineClearTimeout = clearTimer;
@@ -763,6 +813,7 @@ export function installPageTaskGlobals(
       const id = rafNextId++;
       const wasQueueEmpty = rafQueue.size === 0;
       rafQueue.set(id, callback);
+      if (state.scriptExecutionDisabled) rafQueuedWhileDisabled.add(id);
       if (wasQueueEmpty) {
         rafNextFrameAt = Date.now() + RAF_FRAME_MS;
         notePaintWake();
@@ -772,6 +823,7 @@ export function installPageTaskGlobals(
     };
     globalThis.cancelAnimationFrame = (id) => {
       rafQueue.delete(id);
+      rafQueuedWhileDisabled.delete(id);
     };
   }
 }

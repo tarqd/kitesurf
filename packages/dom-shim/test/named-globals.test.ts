@@ -44,10 +44,13 @@ vi.mock("../src/state.js", async (importOriginal) => {
   };
 });
 
+import { getInternalState } from "../src/internal-state.js";
 import {
   installConnectedNamedGlobals,
+  installInitialNamedGlobals,
   installNamedPropertiesObject,
   syncNamedGlobals,
+  updateNamedGlobal,
 } from "../src/window.js";
 
 const NAME = "lazyNamedProbe";
@@ -229,16 +232,21 @@ it("returns an iframe contentWindow for an iframe id with a matching name", () =
   expect(globalValue(NAME)).toBe(contentWindow);
 });
 
-it("does not expose numeric, underscore, or dollar names", () => {
+it("exposes numeric, underscore, and dollar ids", () => {
   installNamedPropertiesObject();
-  for (const [index, name] of ["_probe", "$probe", "0"].entries()) {
-    connect(NODE + index, name, { localName: "div" });
+  const elements = [
+    ["_probe", { localName: "div" }],
+    ["$probe", { localName: "div" }],
+    ["0num", { localName: "div" }],
+  ] as const;
+  for (const [index, [name, element]] of elements.entries()) {
+    connect(NODE + index, name, element);
     installConnectedNamedGlobals(NODE + index);
   }
 
-  for (const name of ["_probe", "$probe", "0"]) {
-    expect(name in globalThis).toBe(false);
-    expect(globalValue(name)).toBeUndefined();
+  for (const [name, element] of elements) {
+    expect(name in globalThis).toBe(true);
+    expect(globalValue(name)).toBe(element);
   }
 });
 
@@ -278,4 +286,89 @@ it("clears the previous document's names when a second document installs", () =>
 
   expect(NAME in globalThis).toBe(false);
   expect(globalValue(NAME)).toBeUndefined();
+});
+
+// One mark covers every id's accessors, so a document with many ids pays no record per id.
+it("marks the accessor sources once, whatever the number of ids", () => {
+  const internals = getInternalState();
+  const marked: unknown[] = [];
+  internals.markNativeSource = (fn: unknown) => {
+    marked.push(fn);
+  };
+  try {
+    installNamedPropertiesObject();
+    connect(NODE, NAME, { localName: "div" });
+    connect(NODE + 1, "namedProbeSecond", { localName: "div" });
+    installConnectedNamedGlobals(NODE);
+    installConnectedNamedGlobals(NODE + 1);
+
+    const proto = Object.getPrototypeOf(globalThis);
+    const first = Object.getOwnPropertyDescriptor(proto, NAME);
+    const second = Object.getOwnPropertyDescriptor(proto, "namedProbeSecond");
+    expect(marked).toHaveLength(2);
+    expect(marked).toContain(first?.get);
+    expect(marked).toContain(first?.set);
+    // The other id's accessors share the marked source.
+    const text = (fn: unknown) => Function.prototype.toString.call(fn);
+    expect(text(second?.get)).toBe(text(first?.get));
+    expect(text(second?.set)).toBe(text(first?.set));
+  } finally {
+    internals.markNativeSource = null;
+  }
+});
+
+it("keeps a page-replaced accessor on the named properties object when the element leaves", () => {
+  installNamedPropertiesObject();
+  connect(NODE, NAME, { localName: "div" });
+  installConnectedNamedGlobals(NODE);
+
+  const proto = Object.getPrototypeOf(globalThis);
+  const customGet = () => "page-custom";
+  Object.defineProperty(proto, NAME, {
+    configurable: true,
+    enumerable: false,
+    get: customGet,
+    set: () => {},
+  });
+
+  detach(NODE);
+  syncNamedGlobals(NODE);
+  expect(Object.getOwnPropertyDescriptor(proto, NAME)?.get).toBe(customGet);
+  expect(globalValue(NAME)).toBe("page-custom");
+
+  // Re-installing for a second document also preserves page-replaced properties.
+  installNamedPropertiesObject();
+  expect(Object.getOwnPropertyDescriptor(proto, NAME)?.get).toBe(customGet);
+  Reflect.deleteProperty(proto, NAME);
+});
+
+it("stamps pre-scanned ids, including non-identifiers, without overwriting prototype members", () => {
+  installNamedPropertiesObject();
+  const a = { localName: "div" };
+  const b = { localName: "span" };
+  connect(NODE, NAME, a);
+  connect(NODE + 1, "hyphen-id", b);
+  installInitialNamedGlobals([NAME, "toString", "hyphen-id"].join("\x00"));
+
+  expect(globalValue(NAME)).toBe(a);
+  expect("hyphen-id" in globalThis).toBe(true);
+  expect(Reflect.get(globalThis, "hyphen-id")).toBe(b);
+  expect(globalValue("toString")).toBe(Object.prototype.toString);
+});
+
+it("installs non-identifier ids on runtime attribute and insertion paths", () => {
+  installNamedPropertiesObject();
+  const inserted = { localName: "div" };
+  connect(NODE, "hyphen-id", inserted);
+  installConnectedNamedGlobals(NODE);
+  expect("hyphen-id" in globalThis).toBe(true);
+  expect(Reflect.get(globalThis, "hyphen-id")).toBe(inserted);
+
+  const renamed = { localName: "span" };
+  state.wrappers.set(NODE + 1, renamed);
+  state.ids.set(NODE + 1, "hyphen-write");
+  state.connected.add(NODE + 1);
+  updateNamedGlobal(null, "hyphen-write");
+  expect("hyphen-write" in globalThis).toBe(true);
+  expect(Reflect.get(globalThis, "hyphen-write")).toBe(renamed);
 });

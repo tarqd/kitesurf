@@ -108,6 +108,11 @@ export function formBehindProxy<T extends object>(form: T): T {
 
 export const inputState = new Map<number, InputControlState>();
 
+// The visible text of a text control, for the selection stringifier.
+export function visibleInputValue(el: { _id: number; value: string | number }): string {
+  return String(el.value);
+}
+
 export let selectednessWrites = 0;
 export class SelectednessMap<K, V> extends Map<K, V> {
   override set(key: K, value: V): this {
@@ -190,10 +195,8 @@ export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
 export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
 export const sizesCache = new WeakMap<object, DOMTokenListCls>();
 
-// Per-instance getter / setter functions for the various
-// collection / proxy types. WeakMap-keyed by the proxy itself.
+// Per-instance getter function for live NodeLists. WeakMap-keyed by the proxy.
 export const nodeListGetters = new WeakMap<object, () => NodeBase[]>();
-export const htmlCollectionGetters = new WeakMap<object, () => Element[]>();
 
 // A sheet holds its owner, so its cache must not outlive the owner's wrapper.
 export const sheetCache = new WeakMap<object, CSSStyleSheetCtor>();
@@ -208,6 +211,9 @@ export const postMutationHooks: Array<(hint?: MutationHint) => void> = [];
 export const moPendingObservers = new Set<MutationObserverImpl>();
 
 export const parsedHandleXml = new WeakSet<object>();
+// XML handles whose elements carry their namespace and prefix (core's XmlDocument), where the
+// other XML handles hold HTML-parsed elements whose namespace the shim infers from xmlns.
+export const parsedHandleExactNames = new WeakSet<object>();
 
 // Registries keyed by a DomHandle keep the handle off the page-visible object, but
 // the collection prototypes are shared with the page: a replaced method must never
@@ -231,6 +237,9 @@ const weakMapGet = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K) =>
 );
 const weakMapSet = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K, value: V) => void>(
   WeakMap.prototype.set,
+);
+const weakMapRemove = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K) => boolean>(
+  WeakMap.prototype.delete,
 );
 const weakSetHas = bindCall<(set: WeakSet<object>, key: object) => boolean>(WeakSet.prototype.has);
 const weakSetAdd = bindCall<(set: WeakSet<object>, key: object) => void>(WeakSet.prototype.add);
@@ -281,6 +290,10 @@ export function hasParsedHandle(node: object): boolean {
 
 export function registerParsedHandle(node: object, handle: DomHandle): void {
   weakMapStore(parsedHandles, node, handle);
+}
+
+export function unregisterParsedHandle(node: object): void {
+  weakMapRemove(parsedHandles, node);
 }
 
 export const boundFromGlobal = new WeakMap<object, Function>();

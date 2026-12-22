@@ -22,6 +22,10 @@ export interface CookieEntry {
   hostOnly: boolean;
   expiresAt: number | null;
   createdAt: number;
+  /** Scheme of the URL that set the cookie, as CDP reports it. */
+  sourceScheme: "Secure" | "NonSecure" | "Unset";
+  /** Port of the URL that set the cookie, or -1 when it has none. */
+  sourcePort: number;
 }
 
 export interface RequestContext {
@@ -272,13 +276,29 @@ export function createCookieJar(): CookieJar {
     return { name, value, attrs };
   }
 
+  // RFC 6265 5.1.4: the directory of the request path, "/" at the top level.
+  function defaultPath(requestPath: string): string {
+    if (!requestPath.startsWith("/")) return "/";
+    const slash = requestPath.lastIndexOf("/");
+    return slash === 0 ? "/" : requestPath.slice(0, slash);
+  }
+
+  // RFC 6265 5.2.4: a Path attribute that is missing, empty or does not start
+  // with "/" leaves the cookie on the request's default path.
+  function cookiePath(attrs: Map<string, string>, requestPath: string): string {
+    const claimed = attrs.get("path");
+    return claimed !== undefined && claimed.startsWith("/") ? claimed : defaultPath(requestPath);
+  }
+
   function buildEntry(
     parsed: { name: string; value: string; attrs: Map<string, string> },
     host: string,
     hostOnly: boolean,
+    setFromUrl: string,
+    requestPath: string,
   ): CookieEntry {
     const a = parsed.attrs;
-    const path = a.get("path") || "/";
+    const path = cookiePath(a, requestPath);
     const secure = a.has("secure");
     const httpOnly = a.has("httponly");
     const ssRaw = (a.get("samesite") || "").toLowerCase();
@@ -294,6 +314,16 @@ export function createCookieJar(): CookieJar {
       const t = Date.parse(a.get("expires") || "");
       if (Number.isFinite(t)) expiresAt = t;
     }
+    const source = new URL(setFromUrl);
+    const sourceScheme =
+      source.protocol === "https:" ? "Secure" : source.protocol === "http:" ? "NonSecure" : "Unset";
+    const sourcePort = source.port
+      ? Number(source.port)
+      : source.protocol === "https:"
+        ? 443
+        : source.protocol === "http:"
+          ? 80
+          : -1;
     return {
       name: parsed.name,
       value: parsed.value,
@@ -303,6 +333,8 @@ export function createCookieJar(): CookieJar {
       httpOnly,
       sameSite,
       hostOnly,
+      sourceScheme,
+      sourcePort,
       expiresAt,
       createdAt: Date.now(),
     };
@@ -320,7 +352,8 @@ export function createCookieJar(): CookieJar {
       if (!secure || !parts.trustworthy) return false;
       const d = parsed.attrs.get("domain");
       if (d !== undefined && d !== "") return false;
-      if ((parsed.attrs.get("path") || "/") !== "/") return false;
+      // The Path attribute itself must be "/"; a default path of "/" does not count.
+      if (parsed.attrs.get("path") !== "/") return false;
     }
     return true;
   }
@@ -391,7 +424,7 @@ export function createCookieJar(): CookieJar {
       return null;
     }
 
-    const entry = buildEntry(parsed, host, hostOnly);
+    const entry = buildEntry(parsed, host, hostOnly, urlStr, parts.path);
     if (ctx !== undefined && ctx.topLevel !== true && entry.sameSite !== "None") {
       const sourceSite = ctx.initiatorOrigin ? schemefulSite(ctx.initiatorOrigin) : null;
       const targetSite = schemefulSite(urlStr);
@@ -512,7 +545,11 @@ export interface CdpCookie {
   httpOnly: boolean;
   secure: boolean;
   session: boolean;
+  /** Present only when the cookie carries a SameSite attribute, as Chrome does. */
   sameSite?: "Strict" | "Lax" | "None";
+  priority: "Low" | "Medium" | "High";
+  sourceScheme: "Unset" | "NonSecure" | "Secure";
+  sourcePort: number;
 }
 
 export function entryToCdp(c: CookieEntry): CdpCookie {
@@ -521,11 +558,15 @@ export function entryToCdp(c: CookieEntry): CdpCookie {
     value: c.value,
     domain: c.hostOnly ? c.host : `.${c.host}`,
     path: c.path,
-    expires: c.expiresAt == null ? -1 : Math.floor(c.expiresAt / MILLISECONDS_PER_SECOND),
+    // Chrome keeps the fractional part of a persistent expiry.
+    expires: c.expiresAt == null ? -1 : c.expiresAt / MILLISECONDS_PER_SECOND,
     size: c.name.length + c.value.length,
     httpOnly: c.httpOnly,
     secure: c.secure,
     session: c.expiresAt == null,
+    priority: "Medium",
+    sourceScheme: c.sourceScheme,
+    sourcePort: c.sourcePort,
   };
   if (c.sameSite) out.sameSite = c.sameSite;
   return out;
@@ -568,7 +609,9 @@ export function setCdpCookie(jar: CookieJar, raw: unknown): CookieEntry | null {
   const url = p.url ?? (domain ? `https://${domain.replace(/^\./, "")}/` : "");
   if (!url) return null;
   const segs: string[] = [`${p.name}=${p.value ?? ""}`];
-  if (p.path) segs.push(`Path=${p.path}`);
+  // Chrome builds the cookie URL from the host alone, so a call without a path gets "/", not
+  // the directory of `url`.
+  segs.push(`Path=${p.path || "/"}`);
   if (domain.startsWith(".")) segs.push(`Domain=${domain}`);
   if (p.secure === true) segs.push("Secure");
   if (p.httpOnly === true) segs.push("HttpOnly");

@@ -104,6 +104,7 @@ export interface ListenerEntry {
   capture: boolean;
   once: boolean;
   passive: boolean;
+  internal?: boolean;
   detachAbort?: () => void;
 }
 
@@ -117,6 +118,12 @@ export interface BuildDocumentOpts {
   /** The document may navigate the top-level frame, because its sandbox allows it. */
   topNavigationAllowed?: boolean;
   doctypeMarker?: string | null;
+  /** The response media type without parameters, or "text/html" when unknown. */
+  contentType?: string;
+  /** The parser's mode for the source: quirks only without a doctype in HTML. */
+  compatMode?: "CSS1Compat" | "BackCompat";
+  /** The source's leading doctype, or null when it has none. */
+  doctypeInfo?: { name: string; publicId: string; systemId: string } | null;
   userAgent?: string | null;
   referrer?: string;
   getCurrentUrl?: () => string;
@@ -144,6 +151,7 @@ export interface BuildDocumentOpts {
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
   hitTestViaPaint?: (x: number, y: number) => number;
+  hitTestElementsViaPaint?: (x: number, y: number) => number[] | null;
   getComputedStyleForAuthId?: (
     id: number,
     pseudo?: string,
@@ -207,6 +215,7 @@ export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot 
   null;
 export let getStickyShiftByAuthId: ((id: number) => Float32Array | null) | null = null;
 export let hitTestViaPaint: ((x: number, y: number) => number) | null = null;
+export let hitTestElementsViaPaint: ((x: number, y: number) => number[] | null) | null = null;
 export let getComputedStyleValueForAuthId: ((id: number, name: string) => string | null) | null =
   null;
 export let getComputedStyleForAuthId:
@@ -310,6 +319,18 @@ export function setDocumentId(id: number): void {
 }
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
+
+// The ShadowRootInit options of each shadow root, by root id, for its getters and getHTML.
+export interface ShadowRootOptions {
+  delegatesFocus: boolean;
+  serializable: boolean;
+  clonable: boolean;
+}
+export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
+
+// The `is` option a custom element was created with (document.createElement(tag, { is })).
+// attachShadow() reads it to look up a customized built-in's disabledFeatures.
+export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
 
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
@@ -466,9 +487,11 @@ type QualifiedNameFilter = typeof import("./collections.js").filterByQualifiedNa
 type StyleSheetStubFactory = typeof import("./collections.js").makeStyleSheetStub;
 let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
+type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
+let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
 type MakeDOMTokenList = (
-  read: () => string | null,
-  write: (value: string) => void,
+  el: Element,
+  attr: string,
   supported?: ReadonlySet<string>,
 ) => DOMTokenListCls;
 let makeDOMTokenListFn: MakeDOMTokenList | null = null;
@@ -484,6 +507,9 @@ export function setMakeNodeList(fn: MakeNodeList): void {
 }
 export function setMakeHtmlCollection(fn: MakeHtmlCollection): void {
   makeHtmlCollectionFn = fn;
+}
+export function setMakeChildrenCollection(fn: MakeChildrenCollection): void {
+  makeChildrenCollectionFn = fn;
 }
 export function setMakeDOMTokenList(fn: MakeDOMTokenList): void {
   makeDOMTokenListFn = fn;
@@ -515,12 +541,15 @@ export function makeHtmlCollection(
   if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras);
   return makeHtmlCollectionFn!(getList, protoCls, extras);
 }
+export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
+  return makeChildrenCollectionFn!(parentId);
+}
 export function makeDOMTokenList(
-  read: () => string | null,
-  write: (value: string) => void,
+  el: Element,
+  attr: string,
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
-  return makeDOMTokenListFn!(read, write, supported);
+  return makeDOMTokenListFn!(el, attr, supported);
 }
 export function makeNamedNodeMap(
   list: Attr[],
@@ -605,6 +634,14 @@ export function setCollectionsClasses(
   if (ownerSym) OPTIONS_OWNER_SYM = ownerSym;
 }
 
+// Module state that describes the current document but lives in a module that imports this one
+// registers its reset here. Importing those modules from this file would close the cycle they
+// already depend on, so the reset is pushed instead of called through a direct import.
+const documentResetHooks: Array<() => void> = [];
+export function registerDocumentResetHook(reset: () => void): void {
+  documentResetHooks.push(reset);
+}
+
 export function initState(d: DomHandle, url: string, cookies: string, o?: BuildDocumentOpts): void {
   dom = d;
   pageUrl = url;
@@ -627,6 +664,8 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getStickyShiftByAuthId =
     o && typeof o.getStickyShiftByAuthId === "function" ? o.getStickyShiftByAuthId : null;
   hitTestViaPaint = o && typeof o.hitTestViaPaint === "function" ? o.hitTestViaPaint : null;
+  hitTestElementsViaPaint =
+    o && typeof o.hitTestElementsViaPaint === "function" ? o.hitTestElementsViaPaint : null;
   getComputedStyleForAuthId =
     o && typeof o.getComputedStyleForAuthId === "function" ? o.getComputedStyleForAuthId : null;
   getComputedStyleValueForAuthId =
@@ -651,6 +690,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   cookieString = typeof cookies === "string" ? cookies : "";
   listenerRegistry.clear();
   shadowRootModes.clear();
+  shadowRootOptions.clear();
   declarativeShadowRoots.clear();
 
   documentImpl = null;
@@ -658,6 +698,13 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   windowProxy = null;
 
   resetRegistries();
+  // A new document reuses node ids, so state kept beside the old tree (an iframe already given a
+  // browsing context, for example) must not answer for the new one.
+  for (const reset of documentResetHooks) {
+    try {
+      reset();
+    } catch {}
+  }
 }
 
 // globalThis with the keys this package and page-script add to it (see global-scope.ts).

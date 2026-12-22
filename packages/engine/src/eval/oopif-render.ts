@@ -24,7 +24,11 @@ import type { FontProfile } from "../cdp/font-profile.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
 import { stubQueryDom } from "../cdp/page-session.ts";
 import { disposeStub } from "../cdp/page-script-generation.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import {
+  navigateSourceFromScan,
+  navigateSourceOf,
+  type NavigateSourceScan,
+} from "@kitesurf/page-script/source-scan";
 import { walkRedirects } from "./redirect-walk.ts";
 import {
   documentKind,
@@ -54,6 +58,7 @@ export interface RenderFrameArgs {
   frameUrl: string;
   // The child document's active sandbox restrictions, intersected with its ancestors.
   sandbox: SandboxRestrictions;
+  scriptExecutionDisabled?: boolean;
   // The trusted committed origins of this frame's ancestors, nearest first.
   ancestorOrigins: CommittedOrigin[];
   viewport?: { width: number; height: number };
@@ -90,9 +95,12 @@ export interface PrespawnedFrame {
   stub: PageScriptStub;
   html: string;
   finalUrl: string;
+  // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
+  contentType: string;
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
+  source?: NavigateSourceScan | undefined;
   warmup: Promise<void>;
 }
 
@@ -331,6 +339,16 @@ export async function prespawnFrameIsolate(
         return { ok: false, error: `frame body ${body.failure}` };
       }
       html = body.text;
+      if (contentType.toLowerCase().includes("application/xhtml")) {
+        const sniffHead = html.slice(0, 512).trimStart();
+        if (
+          sniffHead.length > 0 &&
+          !/^<\?xml(?:\s|\?>)/.test(sniffHead) &&
+          !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead)
+        ) {
+          html = `<?xml version="1.0" encoding="UTF-8"?>\n${html}`;
+        }
+      }
     } else {
       const body = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, args.connectionId);
       if (!body.ok) {
@@ -362,9 +380,11 @@ export async function prespawnFrameIsolate(
 
   let metaCsp: string[];
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
+  let source: NavigateSourceScan | undefined;
   try {
     const scan = scanDocument(html);
     metaCsp = scan.metaCsp;
+    source = scan.source;
     modulePreloadPins = modulePreloadSeeds(
       scan.modulePreloads,
       documentBaseUrl(finalUrl, scan.baseHref),
@@ -408,23 +428,36 @@ export async function prespawnFrameIsolate(
     warmup = prepareFrameIsolate(stub, args);
   }
 
-  return { ok: true, stub, html, finalUrl, scriptPolicy, modulePreloadPins, warmup };
+  return {
+    ok: true,
+    stub,
+    html,
+    finalUrl,
+    contentType: docKind === "html" ? contentType : "",
+    scriptPolicy,
+    modulePreloadPins,
+    source,
+    warmup,
+  };
 }
 
 export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
 ): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
-  const { stub, html, finalUrl, scriptPolicy } = pre;
+  const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
-    await stub.navigate(navigateSourceOf(html), finalUrl, {
+    const source = pre.source ? navigateSourceFromScan(html, pre.source) : navigateSourceOf(html);
+    await stub.navigate(source, finalUrl, {
       connectionId: args.connectionId,
       mainFrameId: args.frameId,
       cookieKey: args.cookieKey ?? "",
       sandbox: args.sandbox,
+      ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       ancestorOrigins: args.ancestorOrigins,
+      ...(contentType ? { contentType } : {}),
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,
       ...(viewport

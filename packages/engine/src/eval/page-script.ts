@@ -10,6 +10,7 @@ import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { INTERNAL_STATE_SOURCE, PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
+import { plannedStartupFontPaths } from "@kitesurf/page-script/source-scan";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type {
@@ -18,6 +19,7 @@ import type {
   PageScriptSession,
   ReceivedUpstreamParams,
   SessionOutbound,
+  SourceFontScan,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { PrefetchedStylesheets } from "./prefetch-stylesheets.ts";
@@ -32,7 +34,12 @@ import type {
   PackedException,
   PackedResult,
 } from "@kitesurf/jsrpc-types/shared";
-import type { OutboundProps } from "./outbound.ts";
+import {
+  assetCacheRetainedBytes,
+  getCachedAssetBuffer,
+  getCachedAssetByteLength,
+  type OutboundProps,
+} from "./outbound.ts";
 import {
   openPageScriptRpcSession,
   type RpcSessionCallable,
@@ -45,7 +52,7 @@ import { attributionTails, type AttributionTailExports } from "./attribution-tai
 import { makeWallClock, type HostClock } from "./host-clock.ts";
 import type { SandboxOutboundOverride } from "./outbound.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
-import type { ParentScriptDescriptor } from "../wasm.ts";
+import { getUaFontProfile, type ParentScriptDescriptor } from "../wasm.ts";
 import type { ScriptBundle } from "./script-bundle.ts";
 import { FALLBACK_MODULE_RESOLVER_SOURCE } from "./walk-module-graph.ts";
 import { DEFAULT_FONT_PROFILE, type FontProfile } from "../cdp/font-profile.ts";
@@ -190,6 +197,7 @@ export interface PageScriptStartupInput {
   pixelFree: boolean;
   fontDefer?: boolean;
   fontProfile?: FontProfile;
+  fontScan?: SourceFontScan | null;
 }
 
 function emptyWasmBytes(): ArrayBuffer {
@@ -366,6 +374,9 @@ interface GetOrCreatePageScriptOptions {
   pageIsolate?: { modules?: Record<string, string>; hostClassName?: string };
 }
 
+// Conservative per-isolate module-map cap under outbound's 8 MiB asset cache budget.
+const MAX_INLINED_FONT_BYTES = 6 * 1024 * 1024;
+
 /** Loads one PageScript worker for the supplied target generation and returns its RPC adapter. */
 export function getOrCreatePageScript({
   env,
@@ -403,9 +414,11 @@ export function getOrCreatePageScript({
   // module text and literals for the page's life: ~11 MiB of V8 heap on a large single-page app.
   const scriptDescriptors = (
     Array.isArray(startupInput.scriptDescriptors) ? startupInput.scriptDescriptors : []
-  ).map(({ prefetchedSource, ...d }) =>
-    typeof prefetchedSource === "string" ? { ...d, prefetchedLength: prefetchedSource.length } : d,
-  );
+  ).map(({ prefetchedSource, body, ...d }) => ({
+    ...d,
+    ...(typeof body === "string" ? { bodyLength: body.length } : {}),
+    ...(typeof prefetchedSource === "string" ? { prefetchedLength: prefetchedSource.length } : {}),
+  }));
   const userAgent =
     typeof startupInput.userAgent === "string" && startupInput.userAgent
       ? startupInput.userAgent
@@ -426,20 +439,67 @@ export function getOrCreatePageScript({
   const wasmBake = startupInput.wasmBake ?? null;
   const moduleScriptUrls = scriptBundle ? scriptBundle.moduleScriptUrls : [];
   const moduleScriptCount = moduleScriptUrls.length;
+  const moduleLoadErrors = scriptBundle ? scriptBundle.moduleLoadErrors : {};
   // A baked JSON record's namespace is only trustworthy for an import that asks for JSON.
   const jsonModuleUrls = scriptBundle
     ? Object.entries(scriptBundle.additionalModules)
         .filter(([, baked]) => typeof baked !== "string")
         .map(([url]) => url)
     : [];
+  const hasPreNav = !!(scriptBundle && scriptBundle.preNavSource);
   const hasClassicRegular = !!(scriptBundle && scriptBundle.classicRegularSource);
   const hasClassicAsync = !!(scriptBundle && scriptBundle.classicAsyncSource);
   const csp = Array.isArray(startupInput.csp) ? startupInput.csp : [];
   const metaCsp = Array.isArray(startupInput.metaCsp) ? startupInput.metaCsp : [];
 
+  const modules: PageScriptModules = {};
+  addStaticPageModules(modules);
+  // The shared modules stay on the host side; only these names travel in the load spec.
+  const staticModuleNames = Object.keys(modules);
+
+  const fontImports: string[] = [];
+  const fontEntries: string[] = [];
+  if (!fontDefer && assetCacheRetainedBytes() > 0) {
+    // Pre-inline cached faces this page will request so PageScript skips JSRPC font fetches.
+    let profile: ReturnType<typeof getUaFontProfile> = null;
+    try {
+      profile = getUaFontProfile(fontProfile) ?? getUaFontProfile(DEFAULT_FONT_PROFILE);
+    } catch {}
+    const wanted = profile
+      ? plannedStartupFontPaths(
+          profile,
+          startupInput.fontScan ?? null,
+          startupInput.html,
+          pixelFree,
+        )
+      : [];
+    // Sort by cached byte length first so small faces fit before large ones under the 6 MiB cap,
+    // and check sizes before copying buffers out of assetCache.
+    const candidates: Array<{ path: string; byteLength: number }> = [];
+    for (const path of wanted) {
+      const byteLength = getCachedAssetByteLength(path);
+      if (byteLength !== undefined) candidates.push({ path, byteLength });
+    }
+    candidates.sort((a, b) => a.byteLength - b.byteLength);
+    let fi = 0;
+    let inlinedBytes = 0;
+    for (const { path, byteLength } of candidates) {
+      if (inlinedBytes + byteLength > MAX_INLINED_FONT_BYTES) continue;
+      const buf = getCachedAssetBuffer(path);
+      if (!buf || inlinedBytes + buf.byteLength > MAX_INLINED_FONT_BYTES) continue;
+      inlinedBytes += buf.byteLength;
+      const modName = `__ks_font_${fi}.bin`;
+      modules[modName] = { data: buf };
+      fontImports.push(`import __f${fi} from "./${modName}";`);
+      fontEntries.push(`  ${JSON.stringify(path)}: __f${fi},`);
+      fi++;
+    }
+  }
+
   const startupInputModule = `// AUTO-GENERATED per navigate by getOrCreatePageScript.
 // Carries parent-extracted, parent-pre-fetched per-navigate
 // inputs into the loaded worker's module-init phase.
+${fontImports.join("\n")}
 export const hasHtml = ${JSON.stringify(hasHtml)};
 export const htmlLength = ${JSON.stringify(htmlLength)};
 export const url = ${JSON.stringify(url)};
@@ -448,10 +508,12 @@ export const scriptDescriptors = ${JSON.stringify(scriptDescriptors)};
 export const userAgent = ${JSON.stringify(userAgent)};
 export const referrer = ${JSON.stringify(referrer)};
 export const referrerPolicy = ${JSON.stringify(referrerPolicy)};
+export const hasPreNav = ${JSON.stringify(hasPreNav)};
 export const hasClassicRegular = ${JSON.stringify(hasClassicRegular)};
 export const hasClassicAsync = ${JSON.stringify(hasClassicAsync)};
 export const moduleScriptCount = ${JSON.stringify(moduleScriptCount)};
 export const moduleScriptUrls = ${JSON.stringify(moduleScriptUrls)};
+export const moduleLoadErrors = ${JSON.stringify(moduleLoadErrors)};
 export const jsonModuleUrls = ${JSON.stringify(jsonModuleUrls)};
 export const cdpDebug = ${JSON.stringify(cdpDebug)};
 export const lagWatchdog = ${JSON.stringify(lagWatchdog)};
@@ -462,12 +524,11 @@ export const resourceDrainQuietTurns = ${JSON.stringify(resourceDrainQuietTurns)
 export const csp = ${JSON.stringify(csp)};
 export const metaCsp = ${JSON.stringify(metaCsp)};
 export const insertedBaked = ${JSON.stringify(scriptBundle?.insertedManifest ?? [])};
+export const inlinedFonts = {
+${fontEntries.join("\n")}
+};
 `;
 
-  const modules: PageScriptModules = {};
-  addStaticPageModules(modules);
-  // The shared modules stay on the host side; only these names travel in the load spec.
-  const staticModuleNames = Object.keys(modules);
   modules["__ks_startup_probe_input.js"] = startupInputModule;
   modules["__ks_import_map.js"] =
     scriptBundle?.importMapModuleSource ?? FALLBACK_MODULE_RESOLVER_SOURCE;

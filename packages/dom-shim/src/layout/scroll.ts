@@ -58,35 +58,44 @@ function scrollOffset(): { x: number; y: number } {
 
 function nodeScrollInfoSafe(nodeId: number): AuthScrollInfoSnapshot | null {
   const scrollInfoCb = getScrollInfoByAuthIdCb();
+  let layoutInfo: AuthScrollInfoSnapshot | null = null;
   if (scrollInfoCb) {
     try {
-      const layoutInfo = scrollInfoCb(nodeId);
-      if (layoutInfo && typeof layoutInfo === "object") {
-        let wasmInfo: KsScrollInfo | null = null;
-        try {
-          wasmInfo = dom.nodeScrollInfo(nodeId);
-        } catch {}
-        return {
-          scrollTop: wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0,
-          scrollLeft: wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0,
-          scrollWidth: layoutInfo.scrollWidth ?? 0,
-          scrollHeight: layoutInfo.scrollHeight ?? 0,
-          clientWidth: layoutInfo.clientWidth ?? 0,
-          clientHeight: layoutInfo.clientHeight ?? 0,
-          clientTop: layoutInfo.clientTop ?? 0,
-          clientLeft: layoutInfo.clientLeft ?? 0,
-          contentWidth: layoutInfo.contentWidth ?? layoutInfo.clientWidth ?? 0,
-          contentHeight: layoutInfo.contentHeight ?? layoutInfo.clientHeight ?? 0,
-          hasBox: layoutInfo.hasBox ?? false,
-          overflowsX: !!layoutInfo.overflowsX,
-          overflowsY: !!layoutInfo.overflowsY,
-          userScrollableX: !!layoutInfo.userScrollableX,
-          userScrollableY: !!layoutInfo.userScrollableY,
-          stopScrollChainX: !!layoutInfo.stopScrollChainX,
-          stopScrollChainY: !!layoutInfo.stopScrollChainY,
-        };
-      }
+      layoutInfo = scrollInfoCb(nodeId);
     } catch {}
+  }
+  if (layoutInfo && typeof layoutInfo === "object") {
+    let scrollTop = layoutInfo.scrollTop;
+    let scrollLeft = layoutInfo.scrollLeft;
+    // The callback returns the same snapshot as dom.nodeScrollInfo, so ask wasm only
+    // when it omits the offsets.
+    if (typeof scrollTop !== "number" || typeof scrollLeft !== "number") {
+      let wasmInfo: KsScrollInfo | null = null;
+      try {
+        wasmInfo = dom.nodeScrollInfo(nodeId);
+      } catch {}
+      scrollTop = wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0;
+      scrollLeft = wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0;
+    }
+    return {
+      scrollTop,
+      scrollLeft,
+      scrollWidth: layoutInfo.scrollWidth ?? 0,
+      scrollHeight: layoutInfo.scrollHeight ?? 0,
+      clientWidth: layoutInfo.clientWidth ?? 0,
+      clientHeight: layoutInfo.clientHeight ?? 0,
+      clientTop: layoutInfo.clientTop ?? 0,
+      clientLeft: layoutInfo.clientLeft ?? 0,
+      contentWidth: layoutInfo.contentWidth ?? layoutInfo.clientWidth ?? 0,
+      contentHeight: layoutInfo.contentHeight ?? layoutInfo.clientHeight ?? 0,
+      hasBox: layoutInfo.hasBox ?? false,
+      overflowsX: !!layoutInfo.overflowsX,
+      overflowsY: !!layoutInfo.overflowsY,
+      userScrollableX: !!layoutInfo.userScrollableX,
+      userScrollableY: !!layoutInfo.userScrollableY,
+      stopScrollChainX: !!layoutInfo.stopScrollChainX,
+      stopScrollChainY: !!layoutInfo.stopScrollChainY,
+    };
   }
   try {
     const info = dom.nodeScrollInfo(nodeId);
@@ -172,11 +181,17 @@ function scrollNodeByWheel(
     return false;
   }
 
-  let offset: unknown = null;
+  let offset: { x: number; y: number } | null = null;
   try {
     offset = dom.setNodeScrollOffset(nodeId, targetX, targetY);
   } catch {}
   if (!offset) {
+    stopWheelScrollChain(info, state);
+    return false;
+  }
+  const movedX = canX && state.remainingX !== 0 ? offset.x - beforeX : 0;
+  const movedY = canY && state.remainingY !== 0 ? offset.y - beforeY : 0;
+  if (movedX === 0 && movedY === 0) {
     stopWheelScrollChain(info, state);
     return false;
   }
@@ -188,8 +203,8 @@ function scrollNodeByWheel(
     const element = nodeFor(nodeId);
     if (element) fireElementScroll(element);
   } catch {}
-  state.remainingX -= targetX - beforeX;
-  state.remainingY -= targetY - beforeY;
+  state.remainingX -= movedX;
+  state.remainingY -= movedY;
   if (wheelRemainderIsSmall(state)) return true;
   stopWheelScrollChain(info, state);
   return false;
@@ -203,6 +218,12 @@ function scrollByWheel(hitNodeId: number, dx: number, dy: number): boolean {
   let cur = hitNodeId;
   let safety = 0;
   while (cur != null && cur >= 0 && cur !== htmlId && safety < MAX_SCROLL_CHAIN_HOPS) {
+    try {
+      cur = dom.nextWheelScrollable(cur, htmlId, MAX_SCROLL_CHAIN_HOPS);
+    } catch {
+      break;
+    }
+    if (cur < 0 || cur === htmlId) break;
     safety++;
     const info = nodeScrollInfoSafe(cur);
     if (info && scrollNodeByWheel(cur, info, state, cellX, cellY)) return state.handled;

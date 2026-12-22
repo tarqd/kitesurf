@@ -6,6 +6,7 @@
 //! metrics.
 
 use blitz_dom::CopyStyleGetters as _;
+use std::collections::HashSet;
 use std::panic;
 
 use blitz_dom::node::{SpecialElementData, TextBrush, TextLayout};
@@ -63,7 +64,7 @@ pub(crate) struct Rect {
     pub(crate) width: f32,
     pub(crate) height: f32,
     #[serde(rename = "hasBox", skip_serializing_if = "Option::is_none")]
-    has_box: Option<bool>,
+    pub(crate) has_box: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -132,7 +133,7 @@ impl Rect {
         has_box: None,
     };
 
-    const fn resolved(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    pub(crate) const fn resolved(x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect {
             x,
             y,
@@ -234,21 +235,77 @@ fn padding_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Whether `style` makes its element the containing block of `position: fixed` descendants,
+/// whatever its own `position`: a transform, perspective, filter, `contain: layout | paint`, or
+/// the matching `will-change` value.
+/// <https://www.w3.org/TR/css-position-3/#fixed-cb>
+fn establishes_fixed_containing_block(style: &::style::properties::ComputedValues) -> bool {
+    use style::values::computed::{Perspective, Rotate, Scale, Translate};
+    use style::values::specified::box_::{Contain, WillChangeBits};
+
+    let box_style = style.get_box();
+    let transformed = !box_style.transform.0.is_empty()
+        || !matches!(box_style.translate, Translate::None)
+        || !matches!(box_style.rotate, Rotate::None)
+        || !matches!(box_style.scale, Scale::None)
+        || !matches!(box_style.perspective, Perspective::None);
+    let will_change = box_style.will_change.bits.intersects(
+        WillChangeBits::TRANSFORM
+            | WillChangeBits::PERSPECTIVE
+            | WillChangeBits::FIXPOS_CB_NON_SVG
+            | WillChangeBits::CONTAIN,
+    );
+    let contained = box_style
+        .contain
+        .intersects(Contain::LAYOUT | Contain::PAINT);
+    let effects = style.get_effects();
+
+    transformed
+        || will_change
+        || contained
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+}
+
+/// The flat-tree parent: the assigned slot of a slotted node, the host of a shadow root, else
+/// the DOM parent. A slot that left the node's shadow root is stale and is not followed.
+fn flat_tree_parent(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
+    let assigned_slot = node.assigned_slot().filter(|&slot_id| {
+        doc.get_node(slot_id)
+            .and_then(|slot| slot.containing_shadow_root_id())
+            .and_then(|root_id| doc.get_node(root_id))
+            .and_then(|root| root.shadow_root_data().map(|data| data.host))
+            == node.parent_id()
+    });
+    assigned_slot
+        .or_else(|| node.shadow_root_data().map(|root| root.host))
+        .or_else(|| node.parent_id())
+}
+
 fn containing_block_of(doc: &HtmlDocument, node: &Node) -> Option<NodeId> {
-    use ::style::properties::generated::longhands::position::computed_value::T as Position;
-    use ::style::values::specified::box_::DisplayOutside;
+    use style::properties::generated::longhands::position::computed_value::T as Position;
+    use style::values::specified::box_::DisplayOutside;
     let position = node
         .primary_styles()
         .map_or(Position::Static, |s| *s.get_box().get_position());
-    let mut current = node.parent_id();
-    while let Some(id) = current {
+    // Follow the flat tree: a shadow root's content must reach the host's
+    // ancestors, or an ancestor root never appears in the chain.
+    let mut current = flat_tree_parent(doc.as_ref(), node);
+    for _ in 0..4096 {
+        let Some(id) = current else { break };
+        // A stale flat-tree edge must never name the walk's own start.
+        if id == node.id() {
+            break;
+        }
         let parent = doc.get_node(id)?;
         if let Some(styles) = parent.primary_styles().filter(|_| parent.is_element()) {
-            let transformed = !styles.get_transform().clone().0.is_empty();
             let establishes = match position {
-                Position::Fixed => transformed,
+                Position::Fixed => establishes_fixed_containing_block(&styles),
+                // Out-of-flow boxes are also contained by a transform, filter or `contain`,
+                // which is how a `will-change: transform` scroll container clips them.
                 Position::Absolute => {
-                    transformed || *styles.get_box().get_position() != Position::Static
+                    *styles.get_box().get_position() != Position::Static
+                        || establishes_fixed_containing_block(&styles)
                 }
                 _ => styles.clone_display().outside() != DisplayOutside::None,
             };
@@ -256,7 +313,7 @@ fn containing_block_of(doc: &HtmlDocument, node: &Node) -> Option<NodeId> {
                 return Some(id);
             }
         }
-        current = parent.parent_id();
+        current = flat_tree_parent(doc.as_ref(), parent);
     }
     None
 }
@@ -270,20 +327,40 @@ fn clip_to_containing_blocks(
 ) -> Option<[f32; 4]> {
     let root_element = doc.root_element();
     let body_propagates = overflow_clips(root_element) == (false, false);
+    // An SVG `clip-path="url(#id)"` on an ancestor `<g>`/`<svg>` is not a CSS basic shape, so
+    // the containing-block walk below cannot see it. The clipped canvas box already applies
+    // every SVG ancestor clip; a target clipped away intersects nothing.
+    if is_svg_canvas_descendant(target) {
+        let clipped = svg_descendant_rect_for_node(doc.as_ref(), target.id(), true, true)?;
+        rect = intersect_edges(rect, rect_edges(&clipped))?;
+    }
+    // The target's own clip-path applies before any ancestor's clipping.
+    if has_clip_path(target) {
+        let border_box = rect_edges(&bounding_rect_for_node(doc, target));
+        if let Some(shape) = clip_path_edges(target, border_box) {
+            rect = intersect_edges(rect, shape)?;
+        }
+    }
     let mut node = target;
-    loop {
+    for _ in 0..4096 {
         let Some(id) = containing_block_of(doc, node) else {
             return root.is_none().then_some(rect);
         };
         if Some(id) == root {
             return Some(rect);
         }
-        node = doc.get_node(id)?;
+        let next = doc.get_node(id)?;
+        if next.id() == node.id() {
+            break;
+        }
+        node = next;
         let is_body = node.parent_id() == Some(root_element.id())
             && node
                 .element_data()
                 .is_some_and(|e| &*e.name.local == "body");
         if id == root_element.id() || (is_body && body_propagates) {
+            // The document scroller's scrollMargin is applied to the root rectangle in
+            // `intersection_geometry`; its element box clips nothing here.
             continue;
         }
         let (clip_x, clip_y) = overflow_clips(node);
@@ -299,7 +376,9 @@ fn clip_to_containing_blocks(
         }
         let padding_box = padding_edges(node, border_box);
         let grow = |[l, t, r, b]: [f32; 4]| {
-            if !is_scroll_container(node) {
+            // scrollMargin grows the scrollport of a real scroll container only;
+            // a non-scrollable ancestor, or `overflow: clip`, has no scrollport.
+            if !has_layout_data(node) || !is_scroll_container(node) {
                 return [l, t, r, b];
             }
             let [top, right, bottom, left] = resolve_margins(
@@ -321,18 +400,33 @@ fn clip_to_containing_blocks(
         }
         rect = intersect_edges(rect, clip)?;
     }
+    root.is_none().then_some(rect)
+}
+
+/// Whether the node's own display generates a box. `display: contents` and
+/// `display: none` have no box to intersect.
+fn generates_own_box(node: &Node) -> bool {
+    use style::values::specified::box_::DisplayOutside;
+    node.display_constructed_as().outside() != DisplayOutside::None
 }
 
 fn has_clip_path(node: &Node) -> bool {
-    use ::style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::basic_shape::ClipPath;
     node.primary_styles()
         .is_some_and(|styles| !matches!(styles.get_clip_path().clone(), ClipPath::None))
 }
 
+/// Whether the node draws inside an SVG host's canvas, where only that canvas holds the
+/// `clip-path` references of its ancestors.
+fn is_svg_canvas_descendant(node: &Node) -> bool {
+    node.element_data()
+        .is_some_and(|elem| *elem.namespace() == ns!(svg) && elem.svg_image_data().is_none())
+}
+
 fn clip_path_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
-    use ::style::values::computed::basic_shape::ClipPath;
-    use ::style::values::computed::CSSPixelLength;
-    use ::style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
+    use style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::CSSPixelLength;
+    use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
     let clip_path = node.primary_styles()?.get_clip_path().clone();
     let layout = node.final_layout();
     let reference = |geometry: &ShapeGeometryBox| match geometry {
@@ -428,7 +522,7 @@ fn is_table_root(node: &Node) -> bool {
 /// The table whose grid places a row's cells: the nearest table ancestor, or the anonymous
 /// table blitz wraps around misparented rows and row groups, which keep their DOM parent.
 fn table_root_of<'a>(doc: &'a BaseDocument, node: &Node) -> Option<&'a Node> {
-    use ::style::values::specified::box_::DisplayInside;
+    use style::values::specified::box_::DisplayInside;
     let mut child = node.id();
     let mut parent = doc.get_node(node.parent_id()?)?;
     loop {
@@ -474,12 +568,12 @@ pub(crate) fn take_table_part_rects() -> usize {
 
 /// Blitz lays a table out as a grid of its cells, so rows and row groups get no box of their
 /// own; theirs is the union of `cell_rect` over their cells, when they hold any.
-fn table_part_rect(
+pub(crate) fn table_part_rect(
     doc: &BaseDocument,
     node: &Node,
     cell_rect: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    use ::style::values::specified::box_::DisplayInside;
+    use style::values::specified::box_::DisplayInside;
     let inside = node.primary_styles()?.clone_display().inside();
     if !matches!(
         inside,
@@ -553,7 +647,7 @@ fn table_part_rect(
     Some(Rect::resolved(left, top, right - left, bottom - top))
 }
 
-fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
+pub(crate) fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
     let pos = doc_position(doc, node);
     let size = node.final_layout().size;
     Rect::resolved(
@@ -564,11 +658,108 @@ fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
     )
 }
 
+/// A caption's margin box: CSS 2.1 gives the table wrapper the caption's margins, and the
+/// table's client and scroll boxes include it.
+fn margin_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
+    let rect = layout_box_rect(doc, node);
+    let margin = node.final_layout().margin;
+    Rect::resolved(
+        rect.x - margin.left,
+        rect.y - margin.top,
+        rect.width + margin.left + margin.right,
+        rect.height + margin.top + margin.bottom,
+    )
+}
+
+/// The border box CSSOM View's table `client*` and `scroll*` read: the table wrapper's box for
+/// a table (grid plus captions), the cells' union for a row or row group, and the node's own
+/// box for a cell or caption. `None` for everything else.
+pub(crate) fn table_part_box_rect(doc: &BaseDocument, node: &Node) -> Option<Rect> {
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    let display = node.primary_styles()?.clone_display();
+    let inside = display.inside();
+    if inside == DisplayInside::Table {
+        // A boxless table (inside `display: none`) has no client box.
+        if !has_layout_data(node) {
+            return None;
+        }
+        let mut rect = layout_box_rect(doc, node);
+        // Blitz lays captions as grid rows inside the table's box; CSS puts them outside the
+        // grid, in the table wrapper. Rebuild the wrapper from the grid box and the captions.
+        // A table with no children never becomes a table root and has no captions.
+        let Some(element) = node.element_data() else {
+            return Some(rect);
+        };
+        let SpecialElementData::TableRoot(table) = element.special_data() else {
+            return Some(rect);
+        };
+        let mut captions = Vec::new();
+        for child_id in node.children().iter() {
+            let Some(child) = doc.get_node(child_id) else {
+                continue;
+            };
+            let is_caption = child
+                .primary_styles()
+                .is_some_and(|s| s.clone_display().outside() == DisplayOutside::TableCaption);
+            if is_caption {
+                captions.push(margin_box_rect(doc, child));
+            }
+        }
+        if captions.is_empty() {
+            return Some(rect);
+        }
+        // `border-spacing` is the grid's row and column gap, and zero in the collapsed model.
+        let spacing_x = table.style.gap.width.resolve_or_zero(None, |_, _| 0.0);
+        let spacing_y = table.style.gap.height.resolve_or_zero(None, |_, _| 0.0);
+        // `compensate_caption_margin` insets a caption's inline margins by one border-spacing,
+        // so its margin box is that much narrower than the author's outer box.
+        let caption_width = captions
+            .iter()
+            .map(|caption| caption.width + 2.0 * spacing_x)
+            .fold(0.0, f32::max);
+        let caption_height: f32 = captions.iter().map(|caption| caption.height).sum();
+        rect.width = rect.width.max(caption_width);
+        rect.height = if table.style.size.height.is_auto() {
+            // An auto height already contains the captions. The wrapper drops the outer spacing
+            // around them and the gaps that separate them from the content rows, which CSS
+            // places outside the grid.
+            let content_rows = table.rows.len().saturating_sub(captions.len());
+            let extra_gaps = if content_rows > 0 {
+                captions.len()
+            } else {
+                captions.len() + 1
+            };
+            (rect.height - spacing_y * extra_gaps as f32).max(caption_height)
+        } else {
+            // A definite height is the grid's border box, so the captions sit outside it.
+            rect.height + caption_height
+        };
+        return Some(rect);
+    }
+    if matches!(
+        inside,
+        DisplayInside::TableRow
+            | DisplayInside::TableRowGroup
+            | DisplayInside::TableHeaderGroup
+            | DisplayInside::TableFooterGroup
+    ) {
+        return table_part_rect(doc, node, |cell| Some(layout_box_rect(doc, cell)));
+    }
+    if inside == DisplayInside::TableCell || display.outside() == DisplayOutside::TableCaption {
+        return Some(layout_box_rect(doc, node));
+    }
+    None
+}
+
+/// The node's border box in document space, unclipped: CSSOM View's
+/// `getBoundingClientRect` ignores ancestor overflow and `clip-path`, and the Intersection
+/// Observer narrows only its intersection rect (`clip_to_containing_blocks`).
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn bounding_rect_for_node(doc: &HtmlDocument, node: &Node) -> Rect {
     let mut ancestor = Some(node);
     while let Some(n) = ancestor {
         if let Some(styles) = n.primary_styles() {
-            use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+            use style::values::specified::box_::{DisplayInside, DisplayOutside};
             let display = styles.clone_display();
             let is_none = display.outside() == DisplayOutside::None
                 && display.inside() == DisplayInside::None;
@@ -608,7 +799,9 @@ pub(crate) fn bounding_rect_for_node(doc: &HtmlDocument, node: &Node) -> Rect {
     };
     let size = node.final_layout().size;
     if size.width <= 0.0 || size.height <= 0.0 {
-        if let Some(rect) = svg_descendant_rect_for_node(doc.as_ref(), node.id(), true) {
+        // Clipping never moves a border box, so `getBoundingClientRect` reports the
+        // unclipped canvas box and only `intersectionRect` applies the SVG clips.
+        if let Some(rect) = svg_descendant_rect_for_node(doc.as_ref(), node.id(), true, false) {
             return rect;
         }
         if let Some(rect) = inline_aware_rect_for_node(doc, node.id(), true) {
@@ -632,7 +825,8 @@ fn untransformed_size_for_node(doc: &HtmlDocument, node: &Node) -> (f32, f32) {
     }
     let size = node.final_layout().size;
     if size.width <= 0.0 || size.height <= 0.0 {
-        let fallback = svg_descendant_rect_for_node(doc.as_ref(), node.id(), false)
+        // A clipped-away box still has its full size, so the offsets read the unclipped one.
+        let fallback = svg_descendant_rect_for_node(doc.as_ref(), node.id(), false, false)
             .or_else(|| inline_aware_rect_for_node(doc, node.id(), false));
         if let Some(rect) = fallback {
             return (rect.width, rect.height);
@@ -672,13 +866,13 @@ export interface KsOffsetMetrics {
 }
 "#;
 
-#[derive(Serialize)]
-struct OffsetMetrics {
-    parent: f64,
-    top: f64,
-    left: f64,
-    width: f64,
-    height: f64,
+#[derive(Debug, Serialize)]
+pub(crate) struct OffsetMetrics {
+    pub(crate) parent: f64,
+    pub(crate) top: f64,
+    pub(crate) left: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 /// One line's contribution to an inline node's bounds: `(line index, (x0, y0, x1, y1))`.
@@ -695,28 +889,108 @@ struct InlineOrigin {
     /// The root's own scroll offset.
     scroll_x: f32,
     scroll_y: f32,
+    /// Vertical writing-mode rotation matching `blitz-paint`'s `VerticalText`.
+    vertical: Option<VerticalInline>,
     /// The composed ancestor transform, with the viewport scale it was composed at.
     composed: Option<(kurbo::Affine, f64)>,
+}
+
+/// Vertical writing-mode line mapping matching `blitz-paint`'s `VerticalText::line_transform`.
+/// Parley lays inline content out horizontally; vertical writing modes rotate each line 90°
+/// clockwise around the content-box origin and translate it along the physical block axis.
+#[derive(Clone, Copy)]
+struct VerticalInline {
+    block_extent: f32,
+    block_offset: f32,
+    rl: bool,
+}
+
+impl VerticalInline {
+    fn for_root(inline_root: &Node, block_offset: f32) -> Option<Self> {
+        let writing_mode = inline_root.primary_styles()?.writing_mode;
+        if !writing_mode.is_vertical() {
+            return None;
+        }
+        let layout = inline_root.final_layout();
+        let block_extent = (layout.size.width
+            - layout.padding.left
+            - layout.padding.right
+            - layout.border.left
+            - layout.border.right)
+            .max(0.0);
+        Some(Self {
+            block_extent,
+            block_offset,
+            rl: writing_mode.is_vertical_rl(),
+        })
+    }
+
+    fn map_line_rect(
+        self,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        block_min: f32,
+        block_max: f32,
+    ) -> (f32, f32, f32, f32) {
+        let block_start = if self.rl {
+            self.block_extent - self.block_offset
+        } else {
+            self.block_offset + block_min + block_max
+        };
+        (block_start - ly1, lx0, block_start - ly0, lx1)
+    }
 }
 
 impl InlineOrigin {
     /// `transformed` false leaves the ancestors' transforms out, for sizes CSSOM View gives
     /// before any transform applies.
-    fn new(doc: &HtmlDocument, inline_root: &Node, transformed: bool) -> Self {
+    fn new(doc: &HtmlDocument, inline_root: &Node, block_offset: f32, transformed: bool) -> Self {
         let root_abs = doc_position(doc, inline_root);
         let root_layout = inline_root.final_layout();
         let scroll = inline_root.scroll_offset();
+        let vertical = VerticalInline::for_root(inline_root, block_offset);
         InlineOrigin {
             x: root_abs.x,
             y: root_abs.y,
             content_x: root_layout.padding.left + root_layout.border.left,
-            content_y: root_layout.padding.top + root_layout.border.top,
+            content_y: root_layout.padding.top
+                + root_layout.border.top
+                + if vertical.is_some() {
+                    0.0
+                } else {
+                    block_offset
+                },
             scroll_x: scroll.x as f32,
             scroll_y: scroll.y as f32,
+            vertical,
             composed: transformed
                 .then(|| composed_transform_for_node(doc.as_ref(), inline_root.id()))
                 .flatten(),
         }
+    }
+
+    /// Viewport bounds of a parley-space rect on a line spanning `block_min..block_max`.
+    fn line_bounds(
+        &self,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        block_min: f32,
+        block_max: f32,
+    ) -> (f32, f32, f32, f32) {
+        let (rx0, ry0, rx1, ry1) = match self.vertical {
+            Some(v) => v.map_line_rect(lx0, ly0, lx1, ly1, block_min, block_max),
+            None => (lx0, ly0, lx1, ly1),
+        };
+        self.bounds(
+            self.x + self.content_x + rx0,
+            self.y + self.content_y + ry0,
+            self.x + self.content_x + rx1,
+            self.y + self.content_y + ry1,
+        )
     }
 
     /// Viewport bounds of layout coordinates inside the inline root.
@@ -745,7 +1019,7 @@ const MAX_INLINE_ANCESTOR_STEPS: usize = 32;
 
 /// Whether `styled_id` is positioned out of flow (`position: absolute | fixed`).
 fn is_out_of_flow(base: &BaseDocument, styled_id: NodeId) -> bool {
-    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    use style::properties::generated::longhands::position::computed_value::T as Position;
     base.get_node(styled_id)
         .and_then(|n| n.primary_styles())
         .is_some_and(|s| {
@@ -826,7 +1100,7 @@ fn inline_line_rects_for_node(
     let layout = inline.layout(node.tree());
     let lines: Vec<parley::layout::Line<'_, TextBrush>> = layout.lines().collect();
 
-    let origin = InlineOrigin::new(doc, inline_root, transformed);
+    let origin = InlineOrigin::new(doc, inline_root, inline.block_offset, transformed);
     let accepted = |styled_id: NodeId| {
         contributes_to_inline_bounds(base, inline_root.id(), node_id, styled_id)
     };
@@ -872,11 +1146,17 @@ fn collect_fragment_bounds(
         };
 
         let x_origin = metrics.inline_min_coord + metrics.offset;
-        let x0 = origin.x + origin.content_x + x_origin + fragment.x_start;
-        let x1 = origin.x + origin.content_x + x_origin + fragment.x_end;
-        let y0 = origin.y + origin.content_y + metrics.block_min_coord;
-        let y1 = origin.y + origin.content_y + metrics.block_max_coord;
-        entries.push((fragment.line_index as usize, origin.bounds(x0, y0, x1, y1)));
+        entries.push((
+            fragment.line_index as usize,
+            origin.line_bounds(
+                x_origin + fragment.x_start,
+                metrics.block_min_coord,
+                x_origin + fragment.x_end,
+                metrics.block_max_coord,
+                metrics.block_min_coord,
+                metrics.block_max_coord,
+            ),
+        ));
     }
 }
 
@@ -888,8 +1168,15 @@ fn collect_item_bounds(
     accepted: &impl Fn(NodeId) -> bool,
 ) {
     for (line_index, line) in lines.iter().enumerate() {
+        let line_metrics = line.metrics();
         for item in line.items() {
-            let Some(bounds) = item_bounds(item, origin, accepted) else {
+            let Some(bounds) = item_bounds(
+                item,
+                origin,
+                line_metrics.block_min_coord,
+                line_metrics.block_max_coord,
+                accepted,
+            ) else {
                 continue;
             };
             entries.push((line_index, bounds));
@@ -900,6 +1187,8 @@ fn collect_item_bounds(
 fn item_bounds(
     item: parley::layout::PositionedLayoutItem<'_, TextBrush>,
     origin: &InlineOrigin,
+    block_min: f32,
+    block_max: f32,
     accepted: &impl Fn(NodeId) -> bool,
 ) -> Option<(f32, f32, f32, f32)> {
     match item {
@@ -907,20 +1196,23 @@ fn item_bounds(
             // Glyph-run coordinates include the line's alignment offset.
             let metrics = run.run().font_metrics();
             let baseline = run.baseline();
-            let x0 = origin.x + origin.content_x + run.offset();
-            let x1 = x0 + run.advance();
-            let y0 = origin.y + origin.content_y + baseline - metrics.ascent;
-            let y1 = origin.y + origin.content_y + baseline + metrics.descent;
-            Some(origin.bounds(x0, y0, x1, y1))
+            let lx0 = run.offset();
+            let lx1 = lx0 + run.advance();
+            let ly0 = baseline - metrics.ascent;
+            let ly1 = baseline + metrics.descent;
+            Some(origin.line_bounds(lx0, ly0, lx1, ly1, block_min, block_max))
         }
         parley::layout::PositionedLayoutItem::InlineBox(ibox)
-            if ibox.kind == parley::InlineBoxKind::InFlow
-                && !TextLayout::is_margin_spacer(ibox.id)
-                && accepted(NodeId::from_u64(ibox.id)) =>
+            if !TextLayout::is_margin_spacer(ibox.id) && accepted(NodeId::from_u64(ibox.id)) =>
         {
-            let x0 = origin.x + origin.content_x + ibox.x;
-            let y0 = origin.y + origin.content_y + ibox.y;
-            Some(origin.bounds(x0, y0, x0 + ibox.width, y0 + ibox.height))
+            Some(origin.line_bounds(
+                ibox.x,
+                ibox.y,
+                ibox.x + ibox.width,
+                ibox.y + ibox.height,
+                block_min,
+                block_max,
+            ))
         }
         _ => None,
     }
@@ -1003,28 +1295,55 @@ fn text_node_rect(doc: &BaseDocument, node: &Node) -> Option<Rect> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
+    let scale_f64 = scale as f64;
+    let vertical = VerticalInline::for_root(inline_root, inline.block_offset);
     let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, range.end, Affinity::Downstream);
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    parley::Selection::new(anchor, focus).geometry_with(layout, |r, _line| {
-        x0 = x0.min(r.x0);
-        y0 = y0.min(r.y0);
-        x1 = x1.max(r.x1);
-        y1 = y1.max(r.y1);
+    parley::Selection::new(anchor, focus).geometry_with(layout, |r, line_index| {
+        let (rx0, ry0, rx1, ry1) = if let Some(v) = vertical {
+            let (bmin, bmax) = layout
+                .get(line_index)
+                .map(|line| {
+                    let m = line.metrics();
+                    (m.block_min_coord / scale, m.block_max_coord / scale)
+                })
+                .unwrap_or((r.y0 as f32 / scale, r.y1 as f32 / scale));
+            let (mx0, my0, mx1, my1) = v.map_line_rect(
+                (r.x0 / scale_f64) as f32,
+                (r.y0 / scale_f64) as f32,
+                (r.x1 / scale_f64) as f32,
+                (r.y1 / scale_f64) as f32,
+                bmin,
+                bmax,
+            );
+            (mx0 as f64, my0 as f64, mx1 as f64, my1 as f64)
+        } else {
+            (
+                r.x0 / scale_f64,
+                r.y0 / scale_f64,
+                r.x1 / scale_f64,
+                r.y1 / scale_f64,
+            )
+        };
+        x0 = x0.min(rx0);
+        y0 = y0.min(ry0);
+        x1 = x1.max(rx1);
+        y1 = y1.max(ry1);
     });
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let scale = scale as f64;
     let root_layout = inline_root.final_layout();
     let origin_x = (root_layout.padding.left + root_layout.border.left) as f64;
-    let origin_y = (root_layout.padding.top + root_layout.border.top + inline.block_offset) as f64;
-    let local = kurbo::Rect::new(
-        origin_x + x0 / scale,
-        origin_y + y0 / scale,
-        origin_x + x1 / scale,
-        origin_y + y1 / scale,
-    );
+    let origin_y = (root_layout.padding.top
+        + root_layout.border.top
+        + if vertical.is_some() {
+            0.0
+        } else {
+            inline.block_offset
+        }) as f64;
+    let local = kurbo::Rect::new(origin_x + x0, origin_y + y0, origin_x + x1, origin_y + y1);
     // Text scrolls with its inline root's content. absolute_position
     // already subtracts the root's own scroll offset; the composed
     // transform maps the unscrolled box, so that branch subtracts it.
@@ -1056,6 +1375,7 @@ fn svg_canvas_bbox(
     host: &Node,
     node: &Node,
     depth: u32,
+    clipped: bool,
 ) -> Option<usvg::Rect> {
     let elem = node.element_data()?;
     let synthetic;
@@ -1069,10 +1389,13 @@ fn svg_canvas_bbox(
     if let Some(unode) = tree.node_by_id(key) {
         // usvg gives a kept node with no geometry, such as an empty `<g>`, no box; Chrome reports
         // an empty box at the node's transformed origin.
-        let bbox = unode
-            .bounding_box()
-            .or_else(|| usvg::Rect::from_xywh(0.0, 0.0, 0.0, 0.0))?;
-        return bbox.transform(unode.abs_transform());
+        let bbox = unode.abs_bounding_box().or_else(|| {
+            usvg::Rect::from_xywh(0.0, 0.0, 0.0, 0.0)?.transform(unode.abs_transform())
+        })?;
+        return match clipped {
+            true => svg_apply_ancestor_clips(doc, tree, host, node, bbox),
+            false => Some(bbox),
+        };
     }
     if depth >= 32 {
         return None;
@@ -1085,7 +1408,7 @@ fn svg_canvas_bbox(
         if child.element_data().is_none() {
             continue;
         }
-        let Some(r) = svg_canvas_bbox(doc, tree, host, child, depth + 1) else {
+        let Some(r) = svg_canvas_bbox(doc, tree, host, child, depth + 1, clipped) else {
             continue;
         };
         union = Some(match union {
@@ -1101,10 +1424,85 @@ fn svg_canvas_bbox(
     union
 }
 
+/// A clip path's own box. usvg builds the implicit viewport clip of a nested `<svg>` by hand
+/// and never computes the boxes of that clip path's root, so the root reports an all-zero box
+/// while its children carry the clip's real extent.
+fn svg_clip_path_bbox(clip: &usvg::ClipPath) -> Option<usvg::Rect> {
+    let root = clip.root();
+    if let Some(bbox) = root.bounding_box() {
+        if bbox.width() > 0.0 && bbox.height() > 0.0 {
+            return Some(bbox);
+        }
+    }
+    // A clip path's root is its own coordinate space, so the children's absolute boxes are
+    // already relative to it.
+    let mut union: Option<usvg::Rect> = None;
+    for child in root.children() {
+        let Some(child) = child.abs_bounding_box() else {
+            continue;
+        };
+        union = Some(match union {
+            None => child,
+            Some(current) => usvg::Rect::from_ltrb(
+                current.left().min(child.left()),
+                current.top().min(child.top()),
+                current.right().max(child.right()),
+                current.bottom().max(child.bottom()),
+            )?,
+        });
+    }
+    union
+}
+
+/// Intersects a canvas-space box with the clip-path of the node and each SVG ancestor, the way
+/// an SVG `clip-path="url(#id)"` on a wrapping `<g>` clips the target it holds.
+fn svg_apply_ancestor_clips(
+    doc: &BaseDocument,
+    tree: &usvg::Tree,
+    host: &Node,
+    node: &Node,
+    mut bbox: usvg::Rect,
+) -> Option<usvg::Rect> {
+    let mut current = Some(node.id());
+    while let Some(id) = current {
+        let ancestor = doc.get_node(id)?;
+        let elem = ancestor.element_data()?;
+        if *elem.namespace() != ns!(svg) {
+            break;
+        }
+        let key = elem
+            .attr(local_name!("id"))
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| host.svg_snapshot_id(ancestor.id()));
+        if let Some(key) = key {
+            if let Some(usvg::Node::Group(group)) = tree.node_by_id(&key) {
+                if let Some(clip) = group.clip_path() {
+                    let clip_box = svg_clip_path_bbox(clip)?.transform(group.abs_transform())?;
+                    bbox = usvg::Rect::from_ltrb(
+                        bbox.left().max(clip_box.left()),
+                        bbox.top().max(clip_box.top()),
+                        bbox.right().min(clip_box.right()),
+                        bbox.bottom().min(clip_box.bottom()),
+                    )?;
+                }
+            }
+        }
+        if id == host.id() {
+            break;
+        }
+        current = ancestor.parent_id();
+    }
+    Some(bbox)
+}
+
+/// The viewport box of an element drawn inside an SVG host's canvas. `clipped` applies every
+/// ancestor `clip-path` (what `intersectionRect` needs); `getBoundingClientRect` does not clip.
 fn svg_descendant_rect_for_node(
     doc: &BaseDocument,
     node_id: NodeId,
     transformed: bool,
+    clipped: bool,
 ) -> Option<Rect> {
     let node = doc.get_node(node_id)?;
     let elem = node.element_data()?;
@@ -1131,7 +1529,7 @@ fn svg_descendant_rect_for_node(
     }
     let data = host.element_data()?.svg_image_data()?;
     let tree = &data.tree;
-    let bbox = svg_canvas_bbox(doc, tree, host, node, 0)?;
+    let bbox = svg_canvas_bbox(doc, tree, host, node, 0, clipped)?;
 
     let content_w = host_layout.content_box_width();
     let content_h = host_layout.content_box_height();
@@ -1147,7 +1545,7 @@ fn svg_descendant_rect_for_node(
         let paint_w = svg_w * scale;
         let paint_h = svg_h * scale;
         let position = host.primary_styles()?.get_object_position().clone();
-        use ::style::values::computed::CSSPixelLength;
+        use style::values::computed::CSSPixelLength;
         let off_x = position
             .horizontal
             .resolve(CSSPixelLength::new(content_w - paint_w))
@@ -1212,10 +1610,10 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "layoutMode")]
-    pub fn layout_mode_str(&self) -> String {
+    pub fn layout_mode_str(&self) -> &str {
         match self.layout_mode.get() {
-            LayoutMode::Full => "full".to_string(),
-            LayoutMode::Off => "off".to_string(),
+            LayoutMode::Full => "full",
+            LayoutMode::Off => "off",
         }
     }
 
@@ -1369,7 +1767,9 @@ impl DomHandle {
             let boxed = |id: Option<NodeId>| {
                 id.and_then(|id| doc.get_node(id))
                     .map(|node| (node, bounding_rect_for_node(&doc, node)))
-                    .filter(|(_, rect)| rect.has_box == Some(true))
+                    // `display: contents` and `display: none` generate no box and
+                    // so have no intersection geometry.
+                    .filter(|(node, rect)| rect.has_box == Some(true) && generates_own_box(node))
             };
             let root = match root_internal {
                 None => {
@@ -1382,7 +1782,9 @@ impl DomHandle {
                     ])
                 }
                 Some(id) => boxed(id).map(|(node, rect)| {
-                    if overflow_clips(node) == (false, false) {
+                    // A table root's root rectangle is its wrapper border box, borders
+                    // included, as `getBoundingClientRect` reports it.
+                    if is_table_root(node) || overflow_clips(node) == (false, false) {
                         rect_edges(&rect)
                     } else {
                         padding_edges(node, rect_edges(&rect))
@@ -1412,12 +1814,25 @@ impl DomHandle {
             };
             let [top, right, bottom, left] =
                 resolve_margins(&root_margin, root[2] - root[0], root[3] - root[1]);
-            let expanded = [
+            let mut expanded = [
                 root[0] - left,
                 root[1] - top,
                 root[2] + right,
                 root[3] + bottom,
             ];
+            let root_bounds = expanded;
+            // With no explicit root, the document scroller is the viewport, so its
+            // scrollMargin grows the intersection clip rect (not the reported rootBounds).
+            if root_internal.flatten().is_none() {
+                let [top, right, bottom, left] =
+                    resolve_margins(&scroll_margin, root[2] - root[0], root[3] - root[1]);
+                expanded = [
+                    expanded[0] - left,
+                    expanded[1] - top,
+                    expanded[2] + right,
+                    expanded[3] + bottom,
+                ];
+            }
             let to_viewport = |[l, t, r, b]: [f32; 4]| {
                 GeometryRect::from_edges(l - scroll_x, t - scroll_y, r - scroll_x, b - scroll_y)
             };
@@ -1437,7 +1852,7 @@ impl DomHandle {
             let target_area = target.width * target.height;
             IntersectionGeometry {
                 target: GeometryRect::from_rect(&target, scroll_x, scroll_y),
-                root_bounds: Some(to_viewport(expanded)),
+                root_bounds: Some(to_viewport(root_bounds)),
                 intersection_rect: intersection.map_or(GeometryRect::ZERO, to_viewport),
                 is_intersecting: intersection.is_some(),
                 intersection_ratio: match intersection {
@@ -1457,16 +1872,26 @@ impl DomHandle {
         unchecked_return_type = "KsOffsetMetrics | null"
     )]
     pub fn offset_metrics(&self, node_id: u32) -> Result<JsValue, JsError> {
-        use ::style::properties::generated::longhands::position::computed_value::T as Position;
+        match self.offset_metrics_for(node_id) {
+            Some(metrics) => {
+                serde_wasm_bindgen::to_value(&metrics).map_err(|e| JsError::new(&e.to_string()))
+            }
+            None => Ok(JsValue::NULL),
+        }
+    }
+}
+
+impl DomHandle {
+    /// [`offset_metrics`](Self::offset_metrics) without the JS serialization, which host tests
+    /// cannot build.
+    pub(crate) fn offset_metrics_for(&self, node_id: u32) -> Option<OffsetMetrics> {
+        use style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
-            return Ok(JsValue::NULL);
+            return None;
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
-        };
+        let doc = self.doc.try_borrow().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let node = doc.get_node(internal_id?)?;
             let root_element_id = doc.root_element().id();
@@ -1474,19 +1899,22 @@ impl DomHandle {
             let local_name =
                 |n: &Node| -> Option<String> { n.element_data().map(|e| e.name.local.to_string()) };
             let no_box = |d: ::style::values::specified::box_::Display| {
-                use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+                use style::values::specified::box_::{DisplayInside, DisplayOutside};
                 d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
             };
             let has_layout_box = |id: NodeId| -> bool {
                 let mut cur = Some(id);
-                while let Some(cid) = cur {
+                for _ in 0..4096 {
+                    let Some(cid) = cur else { break };
                     let Some(n) = doc.get_node(cid) else {
                         return false;
                     };
                     if n.is_element() && no_box(n.display_constructed_as()) {
                         return false;
                     }
-                    cur = n.parent_id();
+                    // The flat tree decides what renders: a slotted node is
+                    // hidden when its slot or a shadow-tree ancestor has no box.
+                    cur = flat_tree_parent(doc.as_ref(), n);
                 }
                 true
             };
@@ -1498,7 +1926,7 @@ impl DomHandle {
             let own_name = local_name(node).unwrap_or_default();
 
             let display_none = node.primary_styles().map(|s| {
-                use ::style::values::specified::box_::DisplayOutside;
+                use style::values::specified::box_::DisplayOutside;
                 s.clone_display().outside() == DisplayOutside::None
             });
             let self_boxless = display_none.unwrap_or(true);
@@ -1527,32 +1955,84 @@ impl DomHandle {
             }
 
             let generates_box = |p: &Node| -> bool {
-                use ::style::values::specified::box_::DisplayOutside;
+                use style::values::specified::box_::DisplayOutside;
                 p.primary_styles()
                     .map(|s| s.clone_display().outside() != DisplayOutside::None)
                     .unwrap_or(false)
             };
-            let offset_parent: Option<NodeId> = if own_position == Position::Fixed {
-                None
-            } else {
+            // A fixed box's offsetParent is its nearest ancestor that establishes its
+            // containing block; `position: relative` alone does not.
+            // <https://www.w3.org/TR/css-position-3/#fixed-cb>,
+            // <https://github.com/w3c/csswg-drafts/issues/12352>.
+            let is_fixed_offset_parent = |p: &Node| -> bool {
+                if !p.is_element() || !generates_box(p) {
+                    return false;
+                }
+                let Some(styles) = p.primary_styles() else {
+                    return false;
+                };
+                // `display: contents` generates no box, so it is never an offsetParent.
+                !styles.clone_display().is_contents() && establishes_fixed_containing_block(&styles)
+            };
+            // The node's shadow-including ancestors, so each candidate is a set
+            // lookup instead of a walk to the root.
+            let mut ancestors = HashSet::new();
+            let mut cur = node.parent_id();
+            for _ in 0..4096 {
+                let Some(id) = cur else { break };
+                ancestors.insert(id);
+                // Cross a shadow root to its host, but stay on the DOM parent
+                // chain elsewhere: a slotted node's shadow-tree slot is not an
+                // offsetParent.
+                cur = doc
+                    .get_node(id)
+                    .and_then(|n| n.parent_id().or_else(|| flat_tree_parent(doc.as_ref(), n)));
+            }
+            // CSSOM View's offsetParent walk follows the flat tree: a slotted
+            // node's ancestors are its slot's ancestors, not its light parent's.
+            let offset_parent: Option<NodeId> = {
                 let mut found = None;
-                let mut cur = node.parent_id();
-                while let Some(pid) = cur {
+                let is_fixed = own_position == Position::Fixed;
+                let mut need_fixed_cb = is_fixed;
+                let mut cur = flat_tree_parent(doc.as_ref(), node);
+                for _ in 0..4096 {
+                    let Some(pid) = cur else { break };
                     let Some(p) = doc.get_node(pid) else { break };
                     if p.is_element() && generates_box(p) {
                         let p_pos = p
                             .primary_styles()
                             .map(|s| *s.get_box().get_position())
                             .unwrap_or(Position::Static);
-                        let p_name = local_name(p).unwrap_or_default();
-                        let table_part = own_position == Position::Static
-                            && matches!(p_name.as_str(), "td" | "th" | "table");
-                        if p_pos != Position::Static || p_name == "body" || table_part {
-                            found = Some(pid);
-                            break;
+                        let p_is_ancestor = ancestors.contains(&pid);
+                        if need_fixed_cb {
+                            if !is_fixed_offset_parent(p) {
+                                cur = flat_tree_parent(doc.as_ref(), p);
+                                continue;
+                            }
+                            if p_is_ancestor {
+                                found = Some(pid);
+                                break;
+                            }
+                            // The containing block is inside the shadow tree,
+                            // which CSSOM excludes from offsetParent. Only a
+                            // fixed ancestor continues that chain.
+                            need_fixed_cb = p_pos == Position::Fixed;
+                        } else if p_is_ancestor {
+                            let p_name = local_name(p).unwrap_or_default();
+                            let table_part = own_position == Position::Static
+                                && matches!(p_name.as_str(), "td" | "th" | "table");
+                            if p_pos != Position::Static || p_name == "body" || table_part {
+                                found = Some(pid);
+                                break;
+                            }
+                        } else if p_pos == Position::Fixed {
+                            // Slotted inside a shadow-tree fixed box: keep
+                            // climbing for a fixed containing block that is
+                            // also a shadow-including ancestor.
+                            need_fixed_cb = true;
                         }
                     }
-                    cur = p.parent_id();
+                    cur = flat_tree_parent(doc.as_ref(), p);
                 }
                 found
             };
@@ -1625,21 +2105,30 @@ impl DomHandle {
                     height,
                 });
             }
-            let border = op.final_layout().border;
+            // `op_x`/`op_y` are the offsetParent's border-box origin; CSSOM View measures
+            // from its padding edge (one border inside). Exception: a <table> offsetParent's
+            // own border is outside its table-box origin (clientLeft/Top are 0), so
+            // descendants are measured from its border-box origin without subtracting border.
+            let (padding_x, padding_y) = if is_table_root(op) {
+                (op_x, op_y)
+            } else {
+                let border = op.final_layout().border;
+                (op_x + border.left, op_y + border.top)
+            };
             Some(OffsetMetrics {
                 parent: f64::from(self.external_node_id(op_id)),
-                top: (node_y - op_y + scroll_y - border.top) as f64,
-                left: (node_x - op_x + scroll_x - border.left) as f64,
+                top: (node_y - padding_y + scroll_y) as f64,
+                left: (node_x - padding_x + scroll_x) as f64,
                 width,
                 height,
             })
         }));
-        match result.unwrap_or(None) {
-            Some(m) => serde_wasm_bindgen::to_value(&m).map_err(|e| JsError::new(&e.to_string())),
-            None => Ok(JsValue::NULL),
-        }
+        result.unwrap_or(None)
     }
+}
 
+#[wasm_bindgen]
+impl DomHandle {
     #[wasm_bindgen(js_name = "setViewport")]
     pub fn set_viewport(&self, width: u32, height: u32) {
         use blitz_traits::shell::Viewport;
@@ -1655,6 +2144,7 @@ impl DomHandle {
         doc.set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
         if width_changed {
             doc.as_mut().refresh_responsive_images();
+            self.drain_document_messages(doc.as_mut());
         }
         self.layout_dirty.set(true);
     }

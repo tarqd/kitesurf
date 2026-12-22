@@ -41,6 +41,7 @@ copy_to_bin(
     srcs = glob(["public/**"], exclude = ["public/inspector/**", "public/rbi/**"]),
     visibility = [
         "//packages/engine/test/e2e:__pkg__",
+        "//scripts/hotpath:__pkg__",
         "//tests/pw:__pkg__",
         "//tests/wpt:__pkg__",
     ],
@@ -50,6 +51,11 @@ filegroup(
     name = "fonts",
     srcs = glob(["public/fonts/**"]),
     visibility = ["//packages/core:__pkg__"],
+)
+
+exports_files(
+    ["test/fixtures-worker/assets/bench-static.html"],
+    visibility = ["//scripts/hotpath:__pkg__"],
 )
 
 filegroup(

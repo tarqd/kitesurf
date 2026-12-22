@@ -27,6 +27,7 @@ import {
   createElementInternal,
   createElementNSInternal,
   createTextNodeInternal,
+  createDocumentFragmentInternal,
   inScriptlessDocument,
   AttrCls,
 } from "./state.js";
@@ -64,7 +65,10 @@ import {
   nodeListCache,
   nodeListGetters,
   parsedHandle,
+  parsedHandleExactNames,
   registerParsedHandle,
+  unregisterParsedHandle,
+  weakSetContains,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
@@ -152,27 +156,52 @@ export function stampOwnerDocument(n: object, doc: NodeOwnerDocument | null): vo
 // Attrs follow their element (NodeBase.ownerDocument). Callers remove node from its parent.
 export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
   const isLive = doc === liveWindow().document;
-  const hostId = (doc as Partial<DetachedDocument>)._hostId;
-  const detached = typeof hostId === "number" && hostIdToDoc.get(hostId) === doc;
-  const toXml = detached && !(doc as DetachedDocument)._isHtml;
+  // contentType covers every document class: a `new Document()` and a DOMParser
+  // XML result are XML, while createHTMLDocument and a parsed HTML document are
+  // not. ParsedDocument has no _isHtml field, so it must not be read here.
+  const toXml = !isLive && doc.contentType !== "text/html";
   const stamp = (n: NodeBase | null) => {
     if (!n || typeof n !== "object") return;
     stampOwnerDocument(n, doc);
     // An adopted doctype has no parent.
     if (n.nodeType === DOCTYPE_NODE) syntheticParent.delete(n);
     // tagName casing follows xmlOwned, so an XML node must never take the fast path.
-    if (n.nodeType === ELEMENT_NODE && typeof n._id === "number" && n._id >= 0) {
+    const id = n._id;
+    const elementProps = n as NodeBase & {
+      attributes?: ArrayLike<Idl.Attr | null> | null;
+    };
+    if (n.nodeType === ELEMENT_NODE && typeof id === "number" && id >= 0) {
       if (toXml) {
-        xmlOwned.add(n._id);
-        fastpathMarkSpecial(n._id);
-      } else if (isLive || detached) {
-        xmlOwned.delete(n._id);
+        xmlOwned.add(id);
+        fastpathMarkSpecial(id);
+      } else {
+        xmlOwned.delete(id);
+      }
+      // An attached Attr follows its owner element's document; the stamp also
+      // covers a detached Attr whose ownerDocument falls back to nodeOwnerDoc.
+      let attrs;
+      try {
+        attrs = elementProps.attributes;
+      } catch {
+        attrs = null;
+      }
+      if (attrs) {
+        for (let i = 0; i < attrs.length; i++) {
+          const attribute = attrs[i];
+          if (!attribute) continue;
+          stampOwnerDocument(attribute, doc);
+        }
       }
     }
+    // Attr nodes have no _id and no children; reading n.childNodes would coerce undefined to 0.
+    if (n.nodeType === ATTRIBUTE_NODE) return;
+    let kids;
     try {
-      const kids = n.childNodes;
-      if (kids) for (let i = 0; i < kids.length; i++) stamp(kids[i]);
-    } catch {}
+      kids = n.childNodes;
+    } catch {
+      kids = null;
+    }
+    if (kids) for (let i = 0; i < kids.length; i++) stamp(kids[i]);
   };
   stamp(node);
 }
@@ -365,9 +394,30 @@ function copyOneNodeAcross(
   return null;
 }
 
+// Copies an XML element's subtree into the live document with each name's namespace and prefix.
+// A live wrapper reads a name outside the HTML namespace from elemNs, so each copy that has one
+// gets an entry there, as createElementNS gives it. Null for a node that is not an element.
+function importXmlSubtree(sourceDom: DomHandle, sourceId: number): number | null {
+  const ids = dom.importSubtree(sourceDom, sourceId);
+  if (ids.length === 0) return null;
+  for (const id of ids) {
+    const name = dom.elementName(id);
+    if (!name) continue;
+    const [ns, prefix, local] = name;
+    if (ns === HTML_NS && !prefix) continue;
+    elemNs.set(id, { qname: prefix ? prefix + ":" + local : local, ns: ns || null, viaNS: true });
+    fastpathMarkSpecial(id);
+  }
+  return ids[0] ?? null;
+}
+
 // A deep copy of `sourceId`'s subtree in `destDom`, built with an explicit stack so a deeply
 // nested parsed document cannot overflow the call stack. Skipped node types drop their subtree.
 function copyNodeAcross(sourceDom: DomHandle, sourceId: number, destDom: DomHandle): number | null {
+  if (destDom === dom && weakSetContains(parsedHandleExactNames, sourceDom)) {
+    const copied = importXmlSubtree(sourceDom, sourceId);
+    if (copied !== null) return copied;
+  }
   const rootId = copyOneNodeAcross(sourceDom, sourceId, destDom);
   if (rootId === null) return null;
   const pending: Array<[number, number]> = [[sourceId, rootId]];
@@ -394,6 +444,7 @@ export function adoptIntoDom(
   if (!sourceDom || sourceDom === destDom) return;
   // wasm-bindgen converts a node id argument to a number; do it here.
   const sourceId = Number(wrapper._id);
+  const exactNames = weakSetContains(parsedHandleExactNames, sourceDom);
   const newId = copyNodeAcross(sourceDom, sourceId, destDom);
   if (newId === null) return;
   // Adoption moves the node out of its old tree. Leaving it there made
@@ -406,6 +457,12 @@ export function adoptIntoDom(
   wrapper._id = newId;
   nodeListCache.delete(wrapper);
   if (destDom === dom) {
+    if (exactNames && !NodeBase.prototype.isPrototypeOf(wrapper)) {
+      becomeLiveWrapper(wrapper, newId);
+      adoptedWrapperIds.add(newId);
+      if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
+      return;
+    }
     if (wrapper instanceof NodeBase) cache.set(newId, wrapper);
     adoptedWrapperIds.add(newId);
   }
@@ -415,6 +472,20 @@ export function adoptIntoDom(
     const adoptable: AdoptableNode = wrapper;
     adoptable.ownerDocument = destOwnerDoc;
   }
+}
+
+// Turns a parser-owned wrapper into the live wrapper of its copy at `id`, so the adopted node
+// keeps its identity and gets the live element's full surface, as a browser's adopted node does.
+// Its own fields would shadow the live class's getters, so they go before the live ones come in.
+function becomeLiveWrapper(wrapper: object, id: number): void {
+  cache.delete(id);
+  const live = nodeFor(id);
+  if (!live) return;
+  unregisterParsedHandle(wrapper);
+  for (const key of Reflect.ownKeys(wrapper)) Reflect.deleteProperty(wrapper, key);
+  Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
+  Object.assign(wrapper, live);
+  cache.set(id, wrapper as NodeBase);
 }
 
 // The clone of a node inside a tree: cloneNode answers a DetachedDocument
@@ -587,6 +658,19 @@ function isNodeLike(v: unknown): v is NodeBase {
   return false;
 }
 
+// DOM §4.2.5 "convert nodes into a node": one node goes straight through, and
+// several become one fragment so a batch insertion sees the whole set at once.
+// https://dom.spec.whatwg.org/#converting-nodes-into-a-node
+function convertNodesIntoNode(nodes: Array<NodeBase | string>): NodeBase {
+  const converted = nodes.map((node) =>
+    isNodeLike(node) ? node : createTextNodeInternal(String(node)),
+  );
+  if (converted.length === 1) return converted[0];
+  const fragment = createDocumentFragmentInternal();
+  for (const node of converted) fragment.appendChild(node);
+  return fragment;
+}
+
 function assertNotDocumentChild(child: TreeArg | null | undefined, op: string): void {
   if (!child) return;
   let nt;
@@ -597,6 +681,21 @@ function assertNotDocumentChild(child: TreeArg | null | undefined, op: string): 
   }
   if (nt === DOCUMENT_NODE) {
     throw new DOMException(op + ": cannot insert a Document node", "HierarchyRequestError");
+  }
+}
+
+// An Attr is a Node but only lives in an element's attributes map; inserting it
+// anywhere else is a hierarchy error, not an unsupported shape.
+function assertNotAttrChild(child: TreeArg | null | undefined, op: string): void {
+  if (!child) return;
+  let nt;
+  try {
+    nt = child.nodeType;
+  } catch {
+    return;
+  }
+  if (nt === ATTRIBUTE_NODE) {
+    throw new DOMException(op + ": cannot insert an Attr node", "HierarchyRequestError");
   }
 }
 
@@ -846,7 +945,14 @@ function safeReferenceId(parentId: number, referenceId: number) {
   }
 }
 
-function assertCanHaveChildren(self: NodeBase, op: string): void {
+function assertCanHaveChildren(
+  self: {
+    nodeType?: number;
+    nodeName?: string;
+    _info?: { nodeType?: number; nodeName?: string } | null;
+  },
+  op: string,
+): void {
   let t;
   try {
     t = self.nodeType;
@@ -1181,6 +1287,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
   get childNodes(): NodeListCls<NodeBase> {
     return ownChildNodes(this);
@@ -1290,6 +1397,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   }
   // A child with nodeType ELEMENT_NODE is an Element wrapper.
   get nextElementSibling(): Element | null {
+    if (this._id >= 0) {
+      const sid = dom.adjacentElementSiblingId(this._id, true);
+      return sid >= 0 ? elementFor(sid) : null;
+    }
     const kids = parentChildArray(this);
     if (!kids) return null;
     let i = indexById(kids, this._id);
@@ -1301,6 +1412,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return null;
   }
   get previousElementSibling(): Element | null {
+    if (this._id >= 0) {
+      const sid = dom.adjacentElementSiblingId(this._id, false);
+      return sid >= 0 ? elementFor(sid) : null;
+    }
     const kids = parentChildArray(this);
     if (!kids) return null;
     let i = indexById(kids, this._id);
@@ -1328,6 +1443,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     settleTemplateContent(this);
     assertCanHaveChildren(this, "appendChild");
     assertNotDocumentChild(child, "appendChild");
+    assertNotAttrChild(child, "appendChild");
     assertDoctypeOnlyInDocument(this, child, "appendChild");
     assertNotTextIntoDocument(this, child, "appendChild");
     assertOneElementChild(this, child, "appendChild");
@@ -1384,6 +1500,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
     if (typeof child._id === "number" && child._id >= 0) {
@@ -1442,6 +1559,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
       notifyConnectedCallbacks(child);
+      if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
+      ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
     if (typeof child._serializeForAppend === "function") {
@@ -1489,6 +1608,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
     }
     assertNotDocumentChild(newChild, "insertBefore");
+    assertNotAttrChild(newChild, "insertBefore");
     assertDoctypeOnlyInDocument(this, newChild, "insertBefore");
     assertNotTextIntoDocument(this, newChild, "insertBefore");
     assertOneElementChild(this, newChild, "insertBefore");
@@ -1545,6 +1665,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
     const newId = newChild._id;
@@ -1629,6 +1750,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     else installConnectedNamedGlobals(newChild._id);
     notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    if (oldParent && oldParent !== this) {
+      ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
+    }
+    ksInternals.documentRootChildrenChanged?.(this);
     return newChild;
   }
   removeChild<T extends NodeBase>(child: T): T {
@@ -1677,6 +1802,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
+    ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
   replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
@@ -1715,6 +1841,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
     }
     assertNotDocumentChild(newChild, "replaceChild");
+    assertNotAttrChild(newChild, "replaceChild");
     assertDoctypeOnlyInDocument(this, newChild, "replaceChild");
     assertNotTextIntoDocument(this, newChild, "replaceChild");
     if (typeof newChild._id !== "number" || newChild._id < 0) {
@@ -1795,6 +1922,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
+    if (movedFromParent && !replaceIntraParent) {
+      ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
+    }
+    ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);
     return oldChild;
   }
   before(...nodes: Array<NodeBase | string>): void {
@@ -1805,15 +1936,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viablePrev && argSet.has(viablePrev)) {
       viablePrev = viablePrev.previousSibling;
     }
+    // The conversion moves the argument nodes out of `parent`, so the anchor is
+    // read from the surviving sibling afterwards.
+    const node = convertNodesIntoNode(nodes);
     let anchor = viablePrev ? viablePrev.nextSibling : parent.firstChild;
     while (anchor && argSet.has(anchor)) {
       anchor = anchor.nextSibling;
     }
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (anchor) parent.insertBefore(node, anchor);
-      else parent.appendChild(node);
-    }
+    if (node === anchor) anchor = anchor.nextSibling;
+    if (anchor) parent.insertBefore(node, anchor);
+    else parent.appendChild(node);
   }
   after(...nodes: Array<NodeBase | string>): void {
     const parent = this.parentNode;
@@ -1823,11 +1955,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viableNext && argSet.has(viableNext)) {
       viableNext = viableNext.nextSibling;
     }
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (viableNext) parent.insertBefore(node, viableNext);
-      else parent.appendChild(node);
-    }
+    const node = convertNodesIntoNode(nodes);
+    let anchor = viableNext;
+    if (node === anchor) anchor = anchor.nextSibling;
+    if (anchor) parent.insertBefore(node, anchor);
+    else parent.appendChild(node);
   }
   replaceWith(...nodes: Array<NodeBase | string>): void {
     const parent = this.parentNode;
@@ -1838,11 +1970,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       viableNext = viableNext.nextSibling;
     }
     const selfInArgs = argSet.has(this);
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (viableNext) parent.insertBefore(node, viableNext);
-      else parent.appendChild(node);
-    }
+    const node = convertNodesIntoNode(nodes);
+    if (viableNext) parent.insertBefore(node, viableNext);
+    else parent.appendChild(node);
     if (!selfInArgs) parent.removeChild(this);
   }
   remove(): void {
@@ -1850,18 +1980,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (parent) parent.removeChild(this);
   }
   append(...nodes: Array<NodeBase | string>): void {
-    for (const n of nodes) {
-      const node = isNodeLike(n) ? n : createTextNodeInternal(String(n));
-      this.appendChild(node);
-    }
+    this.appendChild(convertNodesIntoNode(nodes));
   }
   prepend(...nodes: Array<NodeBase | string>): void {
+    const node = convertNodesIntoNode(nodes);
     const first = this.firstChild;
-    for (const n of nodes) {
-      const node = isNodeLike(n) ? n : createTextNodeInternal(String(n));
-      if (first) this.insertBefore(node, first);
-      else this.appendChild(node);
-    }
+    if (first) this.insertBefore(node, first);
+    else this.appendChild(node);
   }
   replaceChildren(...nodes: Array<NodeBase | string>): void {
     settleTemplateContent(this);
@@ -1905,6 +2030,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (added.length > 0 || existing.length > 0) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
 
   insertAdjacentElement(position: string, element: Element): Idl.Element | null {
@@ -2520,7 +2646,8 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
   } else {
     oldValue = (node._info && node._info.nodeValue) || "";
   }
-  if (node._info) node._info.nodeValue = next;
+  if (node instanceof TextNode) node._textData = next;
+  else if (node._info) node._info.nodeValue = next;
   if (node._id < 0) {
     recordCharacterDataMutation(node, oldValue);
     return;
@@ -2548,10 +2675,23 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
   recordCharacterDataMutation(node, oldValue);
 }
 
+const SHARED_TEXT_INFO: WrapperInfo = Object.freeze({
+  nodeType: TEXT_NODE,
+  nodeName: "#text",
+  localName: "",
+  nodeValue: "",
+});
+
+function applyNodeInfo(node: NodeBase, info: WrapperInfo): void {
+  if (node instanceof TextNode) node._textData = info.nodeValue || "";
+  else node._info = info;
+}
+
 class TextNode extends CharacterDataNode implements Idl.Text {
   // NodeBase.prototype installs the Slottable mixin's assignedSlot.
   declare readonly assignedSlot: Idl.HTMLSlotElement | null;
   _typeCheckSeq?: number;
+  _textData: string;
   constructor(arg?: unknown, info?: unknown) {
     if (
       typeof arg === "number" &&
@@ -2561,57 +2701,51 @@ class TextNode extends CharacterDataNode implements Idl.Text {
     ) {
       // A numeric nodeType is the whole check: nodeFor passes a nodeInfo
       // snapshot, and page code can reach this branch with anything.
-      super(arg, info as WrapperInfo);
+      super(arg, SHARED_TEXT_INFO);
+      this._textData = (info as WrapperInfo).nodeValue || "";
       return;
     }
     const data = arg === undefined ? "" : String(arg);
     const id = dom.createTextNode(data);
-    const cachedInfo = dom.nodeInfo(id) || {
-      nodeType: TEXT_NODE,
-      nodeName: "#text",
-      localName: "",
-      nodeValue: data,
-    };
-    super(id, cachedInfo);
+    super(id, SHARED_TEXT_INFO);
+    this._textData = data;
     this._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
   _refreshTextInfo(): void {
     const curSeq = ksState().mutationSeq | 0;
     if (this._typeCheckSeq === curSeq) return;
-    const cached = this._info && this._info.nodeValue;
-    if (typeof cached === "string") {
-      for (let i = 0; i < cached.length; i++) {
-        const c = cached.charCodeAt(i);
-        if (c >= 0xd800 && c <= 0xdfff) {
-          this._typeCheckSeq = curSeq;
-          return;
-        }
+    const cached = this._textData;
+    for (let i = 0; i < cached.length; i++) {
+      const c = cached.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdfff) {
+        this._typeCheckSeq = curSeq;
+        return;
       }
     }
     try {
       const fresh = dom.nodeInfo(this._id);
-      if (fresh) this._info = fresh;
+      if (fresh) this._textData = fresh.nodeValue || "";
     } catch {}
     this._typeCheckSeq = curSeq;
   }
   get data() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set data(v) {
     writeCharacterData(this, v);
   }
   get textContent() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set textContent(v) {
     writeCharacterData(this, v);
   }
   get nodeValue() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set nodeValue(v) {
     writeCharacterData(this, v);
@@ -2775,6 +2909,7 @@ export {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  applyNodeInfo,
   toUint32,
   isNodeLike,
   assertNotDocumentChild,

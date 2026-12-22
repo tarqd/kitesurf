@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::panic;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use blitz_html::HtmlDocument;
@@ -22,6 +23,45 @@ use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
 // Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
 // which the screencast's partial-frame gate already turns into a full frame.
 const SCREENCAST_DAMAGE_CAP: usize = 64;
+
+/// True when an iframe's already-resolved box (CSS px) matches the pushed OOPIF bitmap
+/// dimensions (border box or content box, within 1px for `Math.floor` rounding), so storing
+/// the bitmap only needs paint damage and can skip a full-document relayout.
+fn iframe_layout_matches_bitmap(
+    doc: &blitz_dom::BaseDocument,
+    node_id: NodeId,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let layout = node.final_layout();
+    let border_w = layout.size.width;
+    let border_h = layout.size.height;
+    if border_w <= 0.0 || border_h <= 0.0 {
+        return false;
+    }
+    let target_w = width as f32;
+    let target_h = height as f32;
+    let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
+    if matches(border_w, border_h) {
+        return true;
+    }
+    let content_w = (layout.size.width
+        - layout.padding.left
+        - layout.padding.right
+        - layout.border.left
+        - layout.border.right)
+        .max(0.0);
+    let content_h = (layout.size.height
+        - layout.padding.top
+        - layout.padding.bottom
+        - layout.border.top
+        - layout.border.bottom)
+        .max(0.0);
+    matches(content_w, content_h)
+}
 // Enough to tell a page that reacted to an input from one that did not; past it the
 // read reports overflow, which callers treat as "changed".
 const MARKED_DAMAGE_CAP: usize = 256;
@@ -214,7 +254,12 @@ fn paint_outset(doc: &HtmlDocument, node_id: NodeId) -> Option<f64> {
         let outline = styles.get_outline();
         if !outline.outline_style.none_or_hidden() {
             let width = outline.outline_width.0.to_f64_px();
-            own = own.max(width + outline.outline_offset.to_f64_px());
+            let offset = match outline.outline_offset {
+                ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
+                // `inset` draws the outline inside the border box.
+                ::style::values::computed::BorderSideOffset::Inset => 0.0,
+            };
+            own = own.max(width + offset);
         }
         drop(styles);
         if own > 0.0 {
@@ -277,6 +322,67 @@ fn ink_bounds(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
     };
     let r = composed.transform_rect_bbox(local);
     (r.width() > 0.0 && r.height() > 0.0).then(|| r.scale_from_origin(1.0 / scale))
+}
+
+/// Pinned candidates in tree order, valid until the next layout epoch. `None` when any
+/// node has a fixed background, so a scroll cannot be shifted at all.
+fn pinned_candidates(doc: &HtmlDocument) -> Option<Rc<[NodeId]>> {
+    use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    let mut ids = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        let Some(styles) = node.primary_styles() else {
+            continue;
+        };
+        if styles
+            .get_background()
+            .background_attachment
+            .0
+            .contains(&Attachment::Fixed)
+        {
+            return None;
+        }
+        let pinned = matches!(
+            *styles.get_box().get_position(),
+            Position::Fixed | Position::Sticky
+        );
+        drop(styles);
+        if pinned {
+            ids.push(id);
+        }
+    }
+    Some(Rc::from(ids))
+}
+
+// PageScript keeps at most this many pinned scroll rects and drops the whole set past it
+// (`MAX_PINNED_SCROLL_RECTS` in page-script/src/index.ts), so a longer list is never read.
+const MAX_PINNED_SCROLL_RECTS: usize = 8;
+
+/// `[external id, x, y, width, height]` per pinned node. `None` when a filter hides its
+/// reach, which makes the scroll take a full frame, or when more than
+/// `MAX_PINNED_SCROLL_RECTS` nodes pin, which PageScript discards whole.
+fn pinned_rects_for(
+    doc: &HtmlDocument,
+    ids: &[NodeId],
+    external_id: &dyn Fn(NodeId) -> u32,
+) -> Option<Vec<f64>> {
+    let mut out = Vec::new();
+    let mut pinned = 0usize;
+    for &id in ids {
+        let Some(r) = ink_bounds(doc, id) else {
+            continue;
+        };
+        // Check after `ink_bounds` so hidden/empty candidates do not count toward the cap,
+        // and bail before `paint_outset` and all later candidates once a ninth pins.
+        if pinned >= MAX_PINNED_SCROLL_RECTS {
+            return None;
+        }
+        let reach = paint_outset(doc, id)?;
+        let r = r.inflate(reach, reach);
+        out.extend([external_id(id) as f64, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
+        pinned += 1;
+    }
+    Some(out)
 }
 
 #[wasm_bindgen]
@@ -458,10 +564,21 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -2,
         };
+        let layout_matches = !self.layout_dirty.get()
+            && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
         let rc = doc.kitesurf_set_iframe_image(internal_id, width, height, Arc::new(rgba.to_vec()));
         drop(doc);
         if rc == 1 {
-            self.layout_dirty.set(true);
+            if layout_matches {
+                let mut summary = blitz_dom::DamageSummary::default();
+                summary.paint_nodes.push(internal_id);
+                let mut fan = self.damage_fanout.borrow_mut();
+                fan.owe(&summary);
+                fan.feed_marked(&summary);
+                drop(fan);
+            } else {
+                self.layout_dirty.set(true);
+            }
         }
         rc
     }
@@ -584,7 +701,7 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        self.ensure_layout();
+        self.ensure_layout_for_read();
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -597,46 +714,73 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pinnedRects")]
     pub fn pinned_rects(&self) -> Option<Vec<f64>> {
-                use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
-        use ::style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        self.ensure_layout();
-        let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let mut out = Vec::new();
-            for (id, node) in doc.tree().iter() {
-                let Some(styles) = node.primary_styles() else {
-                    continue;
-                };
-                if styles
-                    .get_background()
-                    .background_attachment
-                    .0
-                    .contains(&Attachment::Fixed)
-                {
-                    return None;
-                }
-                let pinned = matches!(
-                    *styles.get_box().get_position(),
-                    Position::Fixed | Position::Sticky
-                );
-                drop(styles);
-                if let Some(r) = pinned.then(|| ink_bounds(&doc, id)).flatten() {
-                    // A filter's reach is not modelled: the scroll takes a full frame.
-                    let reach = paint_outset(&doc, id)?;
-                    let r = r.inflate(reach, reach);
-                    out.extend([
-                        self.external_node_id(id) as f64,
-                        r.x0,
-                        r.y0,
-                        r.x1 - r.x0,
-                        r.y1 - r.y0,
-                    ]);
+        self.ensure_layout_for_read();
+        let scroll = self.page_scroll.get();
+        let epoch = self.layout_epoch.get();
+        let cache_key = (epoch, scroll.x.to_bits(), scroll.y.to_bits());
+        if let Ok(cache) = self.pinned_rects_cache.try_borrow() {
+            if let Some(entry) = cache.as_ref() {
+                if entry.key == cache_key {
+                    let result = entry.rects.clone();
+                    drop(cache);
+                    return result;
                 }
             }
-            Some(out)
+            drop(cache);
+        }
+        let doc = self.doc.try_borrow().ok()?;
+        // Candidates outlive scroll offsets and transform/relayout ticks: only box construction
+        // (`position`) or `background-attachment: fixed` changes advance `pinned_candidates_epoch`.
+        let candidates_epoch = self.pinned_candidates_epoch.get();
+        let cached = if let Ok(cache) = self.pinned_candidates_cache.try_borrow() {
+            let hit = cache
+                .as_ref()
+                .filter(|(key, _)| *key == candidates_epoch)
+                .map(|(_, candidates)| candidates.clone());
+            drop(cache);
+            hit
+        } else {
+            None
+        };
+        let candidates = cached.or_else(|| self.scan_pinned_candidates(candidates_epoch, &doc));
+        let computed = match candidates {
+            None | Some(None) => None,
+            Some(Some(ids)) if ids.is_empty() => Some(Vec::new()),
+            Some(Some(ids)) => self.compute_pinned_rects(&doc, &ids),
+        };
+        drop(doc);
+        if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
+            *cache = Some(crate::PinnedRectsCacheEntry {
+                key: cache_key,
+                rects: computed.clone(),
+            });
+            drop(cache);
+        }
+        computed
+    }
+
+    /// Scan the tree once per epoch and cache the result; a panicked scan stays uncached.
+    fn scan_pinned_candidates(
+        &self,
+        epoch: u32,
+        doc: &HtmlDocument,
+    ) -> Option<Option<Rc<[NodeId]>>> {
+        let scanned = panic::catch_unwind(panic::AssertUnwindSafe(|| pinned_candidates(doc))).ok();
+        if let Some(found) = scanned.as_ref() {
+            if let Ok(mut cache) = self.pinned_candidates_cache.try_borrow_mut() {
+                *cache = Some((epoch, found.clone()));
+                drop(cache);
+            }
+        }
+        scanned
+    }
+
+    fn compute_pinned_rects(&self, doc: &HtmlDocument, ids: &[NodeId]) -> Option<Vec<f64>> {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            pinned_rects_for(doc, ids, &|id| self.external_node_id(id))
         }))
         .ok()
         .flatten()
@@ -755,6 +899,7 @@ impl DomHandle {
         self.staged_scene.borrow().as_ptr() as u32
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn render_scene_inner(
         &self,
         scroll: (i32, i32),

@@ -19,7 +19,6 @@ import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
-import { rewriteWasmMemoryViews } from "./wasm-memory-views.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -82,7 +81,9 @@ function shouldRebuild() {
     resolve(ROOT, "rust-toolchain.toml"),
     SELF,
     resolve(dirname(SELF), "get-patched-vendor-crates.mjs"),
-    resolve(dirname(SELF), "wasm-memory-views.mjs"),
+    resolve(dirname(SELF), "get-wasm-bindgen.mjs"),
+    resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
+    resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
   ];
   function walkPatches(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -143,9 +144,7 @@ if (!postprocessWasm) {
   }
 }
 
-const wasmBindgen = postprocessWasm
-  ? resolve(process.env.WASM_BINDGEN_BIN)
-  : getWasmBindgen(WASM_BINDGEN_VERSION);
+const wasmBindgen = postprocessWasm ? resolve(process.env.WASM_BINDGEN_BIN) : getWasmBindgen();
 console.log(`[build-wasm] using wasm-bindgen ${WASM_BINDGEN_VERSION} at ${wasmBindgen}`);
 
 const cargoCmd = "cargo build --release --target wasm32-unknown-unknown --lib";
@@ -173,10 +172,23 @@ if (!postprocessWasm) {
   }
 }
 console.log("[build-wasm] wasm-bindgen --target web --typescript");
-execFileSync(wasmBindgen, [cargoWasm, "--out-dir", PKG_DIR, "--target", "web", "--typescript"], {
-  cwd: CORE_DIR,
-  stdio: "inherit",
-});
+execFileSync(
+  wasmBindgen,
+  [
+    cargoWasm,
+    "--out-dir",
+    PKG_DIR,
+    "--out-name",
+    "kitesurf_core",
+    "--target",
+    "web",
+    "--typescript",
+  ],
+  {
+    cwd: CORE_DIR,
+    stdio: "inherit",
+  },
+);
 
 // This tracked manifest lets pnpm resolve core before the ignored wasm outputs exist.
 const pkgJson = {
@@ -210,6 +222,9 @@ if (memprof) {
       [
         "-O3",
         "-g",
+        // Unlimited single-caller inlining merged cold helpers (`Realm::create`, `host_trap_get`,
+        // `next_no_skip`) into hot Boa functions; 150 cut cold/parse CPU for +1.9 KB gzip-9.
+        "--one-caller-inline-max-function-size=150",
         "--enable-simd",
         "--enable-bulk-memory",
         "--enable-nontrapping-float-to-int",
@@ -395,10 +410,34 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
   }
 }
 
-console.log("[build-wasm] post-pass: direct Wasm memory views");
+// The futures executor queues its run loop once and waits for that microtask. A page polyfill
+// of queueMicrotask that never runs it would leave every wasm future unpolled for good.
+console.log("[build-wasm] post-pass: capture queueMicrotask for the futures executor");
 {
   const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
-  writeFileSync(gluePath, rewriteWasmMemoryViews(readFileSync(gluePath, "utf8")));
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// QUEUE-MICROTASK-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const preamble =
+      "// QUEUE-MICROTASK-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "// Captured before page JS runs, so the executor never queues through a page polyfill.\n" +
+      'const __ksQueueMicrotask = typeof queueMicrotask === "function"' +
+      " ? queueMicrotask.bind(globalThis) : null;\n";
+    const CALL = /(__wbg_queueMicrotask_[0-9a-f]+: function\(arg0\) \{\s*)queueMicrotask\(arg0\);/g;
+    const calls = original.match(CALL) ?? [];
+    if (calls.length !== 1) {
+      console.error(
+        "[build-wasm] FATAL: expected one queueMicrotask(arg0) import, found " +
+          calls.length +
+          "; wasm-bindgen's futures queue changed, revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const replaced = original.replace(CALL, "$1(__ksQueueMicrotask ?? queueMicrotask)(arg0);");
+    writeFileSync(gluePath, preamble + replaced);
+    console.log("[build-wasm]   captured queueMicrotask for the futures executor");
+  }
 }
 
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");

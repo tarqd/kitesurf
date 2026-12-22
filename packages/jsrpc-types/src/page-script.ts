@@ -13,7 +13,11 @@ import type {
 } from "./shared.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "./query-dom.ts";
 import type { RenderPort } from "./page-renderer.ts";
-import type { WorkerEventParams, WorkerNavigatorInfo } from "./dedicated-worker.ts";
+import type {
+  WorkerEventParams,
+  WorkerImportedScript,
+  WorkerNavigatorInfo,
+} from "./dedicated-worker.ts";
 import type { SandboxRestrictions } from "./sandbox.ts";
 import type { CommittedOrigin } from "./frame-origin.ts";
 
@@ -25,10 +29,24 @@ export interface ModulePreloadPin {
 export type { SandboxRestrictions } from "./sandbox.ts";
 export type { CommittedOrigin } from "./frame-origin.ts";
 
+/** Non-Latin face groups whose outlines are actually needed by static `<svg><text>` blocks. */
+export interface SourceOutlineGroups {
+  symbols: boolean;
+  symbols2: boolean;
+  math: boolean;
+  cjk: boolean;
+  cjkRegions: string[];
+  scripts: string[];
+}
+
 /** The font faces a document's source wants before its first layout. */
 export interface SourceFontScan {
-  /** A `<canvas>`, or `<svg>` with `<text>`, which paints glyph outlines. */
+  /** A real `<canvas>`, or an inline `<svg>` with `<text>`, which paints glyph outlines. */
   outline: boolean;
+  /** Whether outlines must cover non-Latin, symbol, math, CJK, and emoji glyphs. */
+  outlineNonLatin: boolean;
+  /** When set, only these non-Latin groups need full outlines; others may stay shaping-only. */
+  outlineGroups?: SourceOutlineGroups;
   symbols: boolean;
   symbols2: boolean;
   /** Math-only symbol text, which neither symbol face nor a UA face covers. */
@@ -52,8 +70,15 @@ export interface NavigateSource {
   fonts: SourceFontScan;
   /** Whether the source has an `on…=` attribute. */
   eventHandlerAttributes: boolean;
-  /** The leading doctype, normalised, and the UTF-8 offset just past it. */
-  doctype: { markup: string; utf8End: number } | null;
+  /** The leading doctype, normalised, the UTF-8 offset just past it, and its original-case
+   * identifiers. */
+  doctype: {
+    markup: string;
+    utf8End: number;
+    name: string;
+    publicId: string;
+    systemId: string;
+  } | null;
 }
 
 export interface NavigateOptions {
@@ -71,6 +96,8 @@ export interface NavigateOptions {
   // The effective iframe sandbox restrictions for this document, already intersected with its
   // ancestors. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
+  // Set via Emulation.setScriptExecutionDisabled; blocks page scripts without disabling CDP eval.
+  scriptExecutionDisabled?: boolean;
   // The committed origins of this document's ancestors, nearest first. The engine supplies this
   // trusted snapshot for a child navigation; page script never derives it from the page.
   ancestorOrigins?: CommittedOrigin[];
@@ -82,11 +109,25 @@ export interface NavigateOptions {
   };
   bindingNames?: string[];
   charset?: string;
+  contentType?: string;
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
+  // The emulated window.devicePixelRatio; absent means 1.
+  deviceScaleFactor?: number;
+  layoutMode?: "full" | "off";
   traced?: boolean;
   expectIframeInstalls?: boolean;
+  // Resource Timing entries for external scripts the engine prefetched before the page parsed
+  // them, which the page reports through `performance.getEntriesByType("resource")`.
+  resourceTimings?: Array<{
+    name: string;
+    initiatorType: string;
+    startTime: number;
+    duration: number;
+  }>;
+  // Whether the document's COOP/COEP headers made it cross-origin isolated.
+  crossOriginIsolated?: boolean;
   darkColorScheme?: boolean;
   ttyUaCss?: number;
   ttyCss?: string;
@@ -95,6 +136,19 @@ export interface NavigateOptions {
   // Set while a scene stream follows the target: the page records one scene once it has parsed
   // and its stylesheets are in, before its scripts run, and sends it as `kitesurf.earlyScene`.
   earlyScene?: { producer?: "client" };
+}
+
+export interface ModuleLoadError {
+  readonly src: string;
+  readonly domIndex?: number;
+  readonly message: string;
+}
+
+export interface SameDocumentNavigationEvent {
+  url: string;
+  navigationType: "fragment" | "historyApi" | "other";
+  kind: string;
+  previousUrl: string;
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -108,6 +162,7 @@ export interface NavigateSummary extends Partial<JsWindowDrain> {
   phases?: Record<string, number>;
   bundleExec?: string[];
   fontDegradedReads?: number;
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
 }
 
 export interface LoadCompletion extends JsWindowDrain {
@@ -180,6 +235,16 @@ export interface IframeContentParams {
   // The child document's active restrictions. A facade without allow-scripts keeps no inline
   // handlers, because it is parsed in the embedder's realm.
   sandbox: SandboxRestrictions;
+  // The doctype of the child's own parse input. The HTML snapshot in `html` drops it, so the
+  // identifiers a document type needs arrive here; null when the document declares none.
+  doctype?: IframeDoctype | null;
+}
+
+/** A leading doctype's identifiers, as a DocumentType reports them: absent ids are "". */
+export interface IframeDoctype {
+  name: string;
+  publicId: string;
+  systemId: string;
 }
 
 export interface FrameBitmapParams {
@@ -204,6 +269,9 @@ export interface DeliverMessageParams {
   origin: string;
   sourceFrameOwnerId?: number;
   fromParent?: boolean;
+  // A child that never gets an isolate has its facade in the parent's realm, so the parent's page
+  // script dispatches the message on that frame window instead of the top window.
+  targetFrameId?: string;
 }
 
 export interface ModifierKeys {
@@ -225,6 +293,10 @@ export interface MouseEventInit extends ModifierKeys {
   deltaY: number;
   deltaZ: number;
   deltaMode: number;
+  // Private: true when this wheel event continues the transaction its predecessor started.
+  // The page reuses the document point its first event hit-tested, so scrolling under the
+  // pointer cannot retarget the gesture. Never sent to a page's event listeners.
+  _kitesurfWheelTransaction?: boolean;
 }
 
 export interface KeyEventInit extends ModifierKeys {
@@ -412,11 +484,7 @@ export interface UpstreamEvents {
   "kitesurf.sessionStorage": { ops: LocalStorageOp[]; seq: number };
   "kitesurf.modelContextToolsAdded": { tools: WebMcpTool[] };
   "kitesurf.modelContextToolsRemoved": { names: string[] };
-  "kitesurf.navigatedWithinDocument": {
-    url: string;
-    navigationType: "fragment" | "historyApi" | "other";
-    kind: string;
-    previousUrl: string;
+  "kitesurf.navigatedWithinDocument": SameDocumentNavigationEvent & {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
   "kitesurf.paintDirty": Record<never, never>;
@@ -439,6 +507,8 @@ export interface UpstreamEvents {
     url: string;
     name: string;
     source: string;
+    importBase: string;
+    imports: WorkerImportedScript[];
     navigator: WorkerNavigatorInfo;
   };
   "kitesurf.workerPostMessage": { workerId: number; data: unknown };

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { describe, it, expect } from "vitest";
+import { extractTopLevelDecls } from "@kitesurf/script-gate";
 import {
   analyzeClassicSource,
   buildScriptBundle,
@@ -244,7 +245,7 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
     expect(bundle.additionalModules["https://example.com/helper.js"]).toBe("export const v = 42;");
   });
 
-  it("skips empty module bodies but keeps prefetch-error stubs", () => {
+  it("skips empty module bodies and reports failed modules as load errors", () => {
     const bundle = buildScriptBundle([
       module_("", { src: "/empty.js", prefetchedSource: "" }),
       module_("", {
@@ -255,9 +256,23 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
     expect(bundle.moduleScriptUrls).toHaveLength(1);
     const errUrl = bundle.moduleScriptUrls[0]!;
     expect(errUrl).toMatch(/kitesurf-error\.invalid/);
-    const body = bundle.additionalModules[errUrl]!;
-    expect(body).toContain("module prefetch failed");
-    expect(body).toContain("/broken.js");
+    expect(bundle.additionalModules[errUrl]).toBeUndefined();
+    const err = bundle.moduleLoadErrors[0]!;
+    expect(err.message).toContain("module prefetch failed");
+    expect(err.message).toContain("/broken.js");
+    expect(err.src).toBe("/broken.js");
+    expect(err.domIndex).toBeUndefined();
+  });
+
+  it("targets each failed module's own element when descriptors share a src", () => {
+    const src = "https://cdn.test/shared-fail.js";
+    const bundle = buildScriptBundle([
+      module_("", { src, prefetchError: "HTTP 500", scriptDomIndex: 0 }),
+      module_("", { src, prefetchError: "HTTP 500", scriptDomIndex: 3 }),
+    ]);
+    expect(bundle.moduleScriptUrls).toHaveLength(2);
+    expect(bundle.moduleLoadErrors[0]).toMatchObject({ src, domIndex: 0 });
+    expect(bundle.moduleLoadErrors[1]).toMatchObject({ src, domIndex: 3 });
   });
 });
 
@@ -307,6 +322,39 @@ describe("buildScriptBundle inserted bakes", () => {
     expect(module).toContain('"use strict";');
     expect(module).toContain("var Widget;");
     expect(module).toContain("Widget = class Widget");
+  });
+});
+
+describe("buildScriptBundle classic lexical accessors", () => {
+  it("exposes a top-level let through an accessor that writes the run() binding", () => {
+    const bundle = buildScriptBundle([classic("let clicks = 0;\nconst state = { n: 0 };")]);
+    const src = bundle.classicRegularSource!;
+    expect(src).toContain('__ks_define_property(globalThis, "clicks", {');
+    expect(src).toContain('__ks_define_property(globalThis, "state", {');
+    expect(src).toContain("get: function () { return clicks; }");
+    expect(src).toContain("set: function (__ks_lexical_value) { clicks = __ks_lexical_value; }");
+  });
+
+  it("leaves a var on the data-property path", () => {
+    const bundle = buildScriptBundle([classic("var count = 0;")]);
+    const src = bundle.classicRegularSource!;
+    expect(src).not.toContain('__ks_define_property(globalThis, "count"');
+  });
+
+  it("skips a desynced scan, whose nested declaration is not the run() binding", () => {
+    const body = "!function () { var c = `${`}`}`; let inner = 1; }();";
+    // The scan desyncs and misreads the nested let as top level; exposing that name
+    // globally would shadow a real global with the unused run() variable.
+    expect(extractTopLevelDecls(body).unreliable).toBe(true);
+    const bundle = buildScriptBundle([classic(body)]);
+    expect(bundle.classicRegularSource).not.toContain('__ks_define_property(globalThis, "inner"');
+  });
+  it("applies mixed var, lexical, function, and adjacent class edits in one pass", () => {
+    const body = "var a = 1;let b = 2;const c = 3;function fn(){return a+b+c;}class A{}class B{}";
+    const bundle = buildScriptBundle([classic(body)]);
+    const src = bundle.classicRegularSource!;
+    expect(src).toContain("    a = 1;var b = 2;var   c = 3;function __ks_fn0_fn()");
+    expect(src).toContain("A = class A{};B = class B{};");
   });
 });
 

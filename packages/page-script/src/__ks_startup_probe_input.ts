@@ -5,6 +5,8 @@
 // @ks-declaration-twin for the synthetic sibling generated per navigation.
 // External bodies ride the classic bundle; descriptors retain their byte length.
 
+import type { ModuleLoadError } from "@kitesurf/jsrpc-types/page-script";
+
 export declare const hasHtml: boolean;
 export declare const htmlLength: number;
 export declare const url: string | null;
@@ -14,7 +16,7 @@ export declare const scriptDescriptors: Array<{
   kind: "classic" | "module";
   defer: boolean;
   async: boolean;
-  body: string;
+  bodyLength?: number;
   prefetchedLength?: number;
   prefetchError?: string;
 }>;
@@ -24,6 +26,7 @@ export declare const referrer: string;
 export declare const referrerPolicy: string;
 // Manifest of which user-script buckets were baked into the
 // modules-map; navigate() uses these to gate dynamic-imports.
+export declare const hasPreNav: boolean;
 export declare const hasClassicRegular: boolean;
 export declare const hasClassicAsync: boolean;
 export declare const moduleScriptCount: number;
@@ -33,11 +36,13 @@ export declare const fontDefer: boolean;
 // The connection's UA font profile, validated by the engine; core's UA_FONT_PROFILES names it.
 export declare const fontProfile: string;
 export declare const moduleScriptUrls: string[];
+export declare const moduleLoadErrors: Record<number, ModuleLoadError | undefined>;
 // Module URLs the navigate baked as JSON records; the runtime loader may answer only these
 // from the module map when an import requests type "json".
 export declare const jsonModuleUrls: string[];
 export declare const cdpDebug: boolean;
 export declare const lagWatchdog: boolean;
+export declare const inlinedFonts: Record<string, ArrayBuffer | undefined>;
 export declare const csp: string[];
 export declare const metaCsp: string[];
 export declare const insertedBaked: Array<{ url: string; module: string; digest: string }>;

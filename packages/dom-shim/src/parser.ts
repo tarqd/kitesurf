@@ -8,6 +8,7 @@ import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
   parsedHandle,
+  parsedHandleExactNames,
   parsedHandleXml,
   registerFinalizationHeld,
   registerParsedHandle,
@@ -43,6 +44,7 @@ import {
 import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
+  assertCanHaveChildren,
   parsedAttrs,
   type AdoptableNode,
   type NodeBase,
@@ -246,7 +248,18 @@ class ParsedElement {
       this.tagName = this.localName;
     }
     this.ownerDocument = ownerDoc || null;
-    if (this.nodeType !== ELEMENT_NODE) {
+    this.prefix = null;
+    const exact =
+      this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleExactNames, handle)
+        ? handle.elementName(id)
+        : undefined;
+    if (exact) {
+      const [ns, prefix, local] = exact;
+      this.namespaceURI = ns || null;
+      this.prefix = prefix || null;
+      this.localName = local;
+      this.nodeName = this.tagName = prefix ? prefix + ":" + local : local;
+    } else if (this.nodeType !== ELEMENT_NODE) {
       this.namespaceURI = null;
     } else if (weakSetContains(parsedHandleXml, handle)) {
       const xmlnsAttr = (() => {
@@ -260,7 +273,6 @@ class ParsedElement {
     } else {
       this.namespaceURI = HTML_NS;
     }
-    this.prefix = null;
   }
   get textContent(): string {
     try {
@@ -560,6 +572,7 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("appendChild on DOMParser result (read-only)");
     }
+    assertCanHaveChildren(this, "appendChild");
     const candidate = child;
     if (!candidate) throw notSupported("appendChild: null/undefined child");
     const handle = requireParsedHandle(this);
@@ -603,6 +616,7 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("insertBefore on DOMParser result (read-only)");
     }
+    assertCanHaveChildren(this, "insertBefore");
     if (refChild == null) return this.appendChild(newChild);
     throw notSupported(
       "insertBefore with non-null refChild on iframe doc " +
@@ -1021,6 +1035,16 @@ class ParsedDocument {
     }
     return this._doctypeNode;
   }
+  // Blitz drops the doctype node during parse; the engine passes an XML child's
+  // doctype back so isEqualNode compares the same DocumentType. page-script sends
+  // the identifiers, so store them as the document's leading doctype.
+  __ksSetDoctype(info: DoctypeInfo | string | null): void {
+    if (info !== null && typeof info === "object" && !this._isXml) {
+      info = { ...info, name: info.name.toLowerCase() };
+    }
+    this._doctypeInfo = typeof info === "string" ? leadingDoctype(info.trim(), !this._isXml) : info;
+    this._doctypeNode = undefined;
+  }
   // Parsed sheets are a snapshot of inline text; later edits are not reflected.
   get styleSheets(): Array<InstanceType<typeof CSSStyleSheetCtor>> {
     const list: Array<InstanceType<typeof CSSStyleSheetCtor>> = [];
@@ -1435,10 +1459,30 @@ class DOMParser implements Idl.DOMParser {
   }
 }
 
+// Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
+// response, as an XML document at `url`. With `exactNames`, its elements carry the namespaces
+// and prefixes the markup gives them.
+function xmlDocumentFromHandle(
+  handle: DomHandle,
+  url: string,
+  contentType: string,
+  characterSet: string,
+  doctype: DoctypeInfo | null,
+  exactNames: boolean,
+): ParsedDocument {
+  weakSetInsert(parsedHandleXml, handle);
+  if (exactNames) weakSetInsert(parsedHandleExactNames, handle);
+  const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
+  doc._characterSet = characterSet;
+  doc._doctypeInfo = doctype;
+  return doc;
+}
+
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
 export {
   DOMParser,
+  xmlDocumentFromHandle,
   ParsedElement,
   ParsedFragment,
   ParsedDocument,

@@ -7,6 +7,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      apple_silicon:
+        description: Check native and remote Bazel builds from Apple Silicon
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +20,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The e2e suite, the Playwright and Puppeteer lanes and the WPT gate run on bazelflare's executors.
 jobs:
   # The vouch workflow labels PRs, but labels it adds with GITHUB_TOKEN do not trigger a labeled
   # run, so this gate checks the author directly. Every other job waits for it.
@@ -46,6 +50,28 @@ jobs:
           echo "::error::This pull request is from an unvouched or denounced author. A maintainer must add the ci:approved label before CI runs."
           exit 1
 
+  apple-silicon:
+    if: github.event_name == 'workflow_dispatch' && inputs.apple_silicon
+    needs: vouch
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build natively with the Apple SDK
+        run: |
+          bazelisk test --lockfile_mode=error --test_output=errors --keep_going \
+            //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test \
+            //tests/pptr:workspace //tests/pw:workspace //tests/wpt:inventory
+      - name: Target Linux from the same checkout
+        if: "!cancelled()"
+        run: |
+          bazelisk test --config=bazelflare --lockfile_mode=error --test_output=errors --keep_going \
+            //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test \
+            //tests/pptr:click.test //tests/pw:elementhandle-click.spec.ts //tests/wpt:smoke
+
   # The check, unit, lint and build jobs run in parallel and rerun on their own. On bazelflare they
   # share actions, so the Rust crates still compile once. A fork's pull request builds on the
   # runner, so there each job compiles the crates it needs.
@@ -65,6 +91,8 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: bazel test --test_output=errors //bazel/cc:sysroot_test
       - run: bazel test --keep_going --test_output=errors //:check
       - if: always()
         run: df -h /
@@ -170,10 +198,34 @@ jobs:
             fi
           done
 
-  # The e2e, wpt, playwright and puppeteer jobs are separate checks, rerun on their own when they
-  # flake; on bazelflare they share the other jobs' actions, so the engine compiles once. They save
-  # no cache: the check job saves the same key on main. The ruleset does not require them, so ci does
-  # not wait for them.
+  # The suite jobs share the build cache but can be rerun independently.
+  # A fork lacks bazelflare credentials, so main runs these checks after merge.
+  test262:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: bazel test --keep_going --test_output=all //tests/test262:gate
+      - if: always() && steps.setup.outputs.bazelflare == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test262-results
+          path: |
+            bazel-testlogs/tests/test262/gate/test.xml
+            bazel-testlogs/tests/test262/gate/test.log
+          if-no-files-found: ignore
+
   e2e:
     needs: vouch
     runs-on: ubuntu-latest
@@ -217,8 +269,8 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
-      # Each spec boots an engine on a bazelflare executor, whose image holds the pinned Playwright
-      # checkout. A fork's pull request has no bazelflare, so main runs the lane once it merges.
+      # A fork's pull request has no bazelflare for the per-spec engine processes.
+      # Run the Playwright lane on main once it merges.
       - if: steps.setup.outputs.bazelflare == 'true'
         run: bazel test --keep_going --test_output=errors //tests/pw:specs //tests/pw:expectations_test
       - if: always() && steps.setup.outputs.bazelflare == 'true'
@@ -244,8 +296,8 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
-      # Each spec boots an engine on a bazelflare executor, whose image holds the pinned Puppeteer
-      # checkout. A fork's pull request has no bazelflare, so main runs the lane once it merges.
+      # A fork's pull request has no bazelflare for the per-spec engine processes.
+      # Run the Puppeteer lane on main once it merges.
       - if: steps.setup.outputs.bazelflare == 'true'
         run: bazel test --keep_going --test_output=errors //tests/pptr:specs //tests/pptr:expectations_test
       - if: always() && steps.setup.outputs.bazelflare == 'true'
@@ -271,8 +323,8 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
-      # The buckets run on bazelflare's WPT executors, whose image holds the pinned corpus. A fork's
-      # pull request has no bazelflare, so main runs the gate once it merges.
+      # A fork's pull request has no bazelflare for the isolated WPT buckets.
+      # Run the WPT gate on main once it merges.
       - if: steps.setup.outputs.bazelflare == 'true'
         run: scripts/wpt-ci.sh
       - if: always() && steps.setup.outputs.bazelflare == 'true'

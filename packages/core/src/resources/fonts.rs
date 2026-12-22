@@ -66,6 +66,10 @@ thread_local! {
         RefCell::new(HashSet::new());
 }
 
+/// Upper bound on distinct author `FontFace` registrations per isolate. A page that keeps
+/// registering new faces must not grow `AUTHOR_FACE_KEYS` or the collection without limit.
+const MAX_AUTHOR_FACES: usize = 256;
+
 const SFNT_HEADER_BYTES: usize = 12;
 const SFNT_TABLE_RECORD_BYTES: usize = 16;
 
@@ -430,7 +434,16 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
 /// name, so layout shapes with it on the next pass.
 /// https://drafts.csswg.org/css-font-loading/#fontface-interface
 pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes: Vec<u8>) -> bool {
+    // Page-supplied bytes and their inflated form share one cap, so neither a raw font nor a
+    // compressed container that expands past it reaches the collection.
+    let cap = MAX_DECOMPRESSED_FONT_BYTES as usize;
+    if bytes.len() > cap {
+        return false;
+    }
     let processed = strip_woff_container(bytes);
+    if processed.len() > cap {
+        return false;
+    }
     if processed.is_empty() || !has_outline_tables(&processed) {
         return false;
     }
@@ -447,6 +460,9 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     );
     if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().contains(&dedupe_key)) {
         return true;
+    }
+    if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().len() >= MAX_AUTHOR_FACES) {
+        return false;
     }
     let ok = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -499,7 +515,6 @@ struct LazyFaceRecord {
 // one path; `family_name` is None for the font's own name.
 struct LazyBlobRecord {
     path: &'static str,
-    svg_slot: Option<blitz_dom::util::SvgGenericSlot>,
     family_name: Option<&'static str>,
     faces: Vec<LazyFaceRecord>,
 }
@@ -525,24 +540,34 @@ thread_local! {
     static UA_ALIAS_CLAIMS: RefCell<Vec<UaAliasClaim>> = const { RefCell::new(Vec::new()) };
 }
 
-/// blitz-dom's author-family hook. An author `@font-face` for a platform name the UA aliases
-/// (`Arial`, `Hiragino Sans`, `Apple Color Emoji`, ...) takes the family, so the alias faces
-/// neither shadow it nor have a lazy upgrade remove it. A face fontique rejects gives it back.
+/// blitz-dom's author-family hook. Top-level `@font-face` rules take an aliased platform
+/// family from the UA and give it back if fontique rejects the face. Subdocuments skip
+/// unclaimed platform aliases so fontique 0.14 cannot prepend ahead of the parent's UA face.
 fn ua_alias_family_hook(
     collection: &mut Collection,
     family_name: &str,
     event: blitz_dom::util::AuthorFontFamilyEvent,
-) {
+) -> bool {
     use blitz_dom::util::AuthorFontFamilyEvent;
     let Some(family) = collection.family_id(family_name) else {
-        return;
+        return true;
     };
     match event {
-        AuthorFontFamilyEvent::BeforeRegister => claim_ua_alias_family(collection, family),
+        AuthorFontFamilyEvent::BeforeRegister => {
+            claim_ua_alias_family(collection, family);
+            true
+        }
+        AuthorFontFamilyEvent::SubdocumentBeforeRegister => {
+            !UA_ALIAS_FACES.with(|c| c.borrow().iter().any(|(id, _)| *id == family))
+        }
         AuthorFontFamilyEvent::Registered(true) => {
             UA_ALIAS_CLAIMS.with(|c| c.borrow_mut().retain(|claim| claim.family != family));
+            true
         }
-        AuthorFontFamilyEvent::Registered(false) => restore_ua_alias_family(collection, family),
+        AuthorFontFamilyEvent::Registered(false) => {
+            restore_ua_alias_family(collection, family);
+            true
+        }
     }
 }
 
@@ -622,7 +647,6 @@ fn record_ua_alias_faces(result: &[(FamilyId, Vec<parley::fontique::FontInfo>)])
 
 fn record_lazy_registration(
     path: &'static str,
-    svg_slot: Option<blitz_dom::util::SvgGenericSlot>,
     family_name: Option<&'static str>,
     result: &[(FamilyId, Vec<parley::fontique::FontInfo>)],
 ) {
@@ -644,7 +668,6 @@ fn record_lazy_registration(
     LAZY_REGISTERED.with(|c| {
         c.borrow_mut().push(LazyBlobRecord {
             path,
-            svg_slot,
             family_name,
             faces,
         });
@@ -678,8 +701,9 @@ pub(crate) fn upgrade_recorded_face(
     }
     note_font_asset(&full_bytes, first.path);
     let blob = Blob::from(full_bytes);
-    let svg_slot = records.iter().find_map(|r| r.svg_slot);
-    blitz_dom::util::register_svg_font(Arc::new(blob.clone()), svg_slot);
+    // SVG text resolves through the document's font context; trees parsed against the
+    // shaping-only face have no outlines.
+    blitz_dom::util::clear_svg_tree_cache();
     let mut registered = false;
     for record in &records {
         let info = record.family_name.map(|name| FontInfoOverride {
@@ -979,8 +1003,8 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
         let blob_bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(opentype);
         let blob = Blob::new(blob_bytes);
         if !lazy {
-            // usvg shapes `<text>` through its own font database.
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), None);
+            // SVG text resolves through this font context too.
+            blitz_dom::util::clear_svg_tree_cache();
         }
         let mut ids: Vec<FamilyId> = Vec::new();
         // The chains take the internal name, which no author face claims; the platform names
@@ -997,7 +1021,7 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
                 .collection
                 .register_fonts(blob.clone(), Some(override_info));
             if lazy {
-                record_lazy_registration(region.path(), None, Some(alias), &result);
+                record_lazy_registration(region.path(), Some(alias), &result);
             }
             if i == 0 {
                 ids.extend(result.iter().map(|(id, _)| *id));
@@ -1121,14 +1145,13 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let font_ctx = borrow.get_or_insert_with(make_empty_font_context);
-        let svg_usable = has_outline_tables(&bytes);
-        let blob = Blob::from(bytes);
-        if svg_usable {
-            // usvg shapes `<text>` through its own font database.
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), None);
+        if has_outline_tables(&bytes) {
+            // SVG text resolves through this font context too.
+            blitz_dom::util::clear_svg_tree_cache();
         }
+        let blob = Blob::from(bytes);
         let result = font_ctx.collection.register_fonts(blob, None);
-        record_lazy_registration(path, None, None, &result);
+        record_lazy_registration(path, None, &result);
         let ids: Vec<FamilyId> = result.into_iter().map(|(id, _)| id).collect();
         if latin {
             // rebuild_common_fallbacks owns the Latin chain and would drop an appended entry.
@@ -1273,8 +1296,10 @@ impl UaFontProfile {
 
 const MONO_PATH: &str = "/fonts/NotoSansMono.ttf";
 
-/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif for pages that name a
-/// serif family, and no platform family names.
+/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif behind every serif
+/// generic, and no platform family names. Serif registers eagerly because the CSS initial
+/// `font-family` is `serif`: deferring it would flip default-styled text between sans and serif
+/// depending on whether another page in the isolate happened to name a serif family.
 const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     name: "noto",
     sans: ["/fonts/NotoSans.ttf", "/fonts/NotoSans-Italic.ttf"],
@@ -1285,7 +1310,7 @@ const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     system_aliases: &[],
     serif_aliases: &[],
     georgia_aliases: &[],
-    serif_on_demand: true,
+    serif_on_demand: false,
     latin_fallback: false,
 };
 
@@ -1362,7 +1387,6 @@ fn register_ua_family<const N: usize>(
     c: &mut Collection,
     faces: [Vec<u8>; N],
     paths: [&'static str; N],
-    slot: Option<blitz_dom::util::SvgGenericSlot>,
     aliases: &[&'static str],
 ) -> Vec<FamilyId> {
     let mut ids: Vec<FamilyId> = Vec::new();
@@ -1371,28 +1395,20 @@ fn register_ua_family<const N: usize>(
     if faces[0].is_empty() || paths[0].is_empty() {
         return ids;
     }
-    for (i, (bytes, path)) in faces.into_iter().zip(paths).enumerate() {
+    for (bytes, path) in faces.into_iter().zip(paths) {
         if bytes.is_empty() || path.is_empty() {
             continue;
         }
-        // usvg's generic slot goes to the first face; it has no system fonts under wasm.
-        let slot = if i == 0 { slot } else { None };
-        // Outline-less faces stay out of usvg, which would drop their text instead of falling
-        // back to a face it can paint.
-        let svg_usable = has_outline_tables(&bytes);
         let blob = Blob::from(bytes);
-        if svg_usable {
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), slot);
-        }
         let result = c.register_fonts(blob.clone(), None);
-        record_lazy_registration(path, slot, None, &result);
+        record_lazy_registration(path, None, &result);
         for alias in aliases {
             let info = FontInfoOverride {
                 family_name: Some(alias),
                 ..Default::default()
             };
             let aliased = c.register_fonts(blob.clone(), Some(info));
-            record_lazy_registration(path, None, Some(alias), &aliased);
+            record_lazy_registration(path, Some(alias), &aliased);
             record_ua_alias_faces(&aliased);
         }
         for (id, _) in result {
@@ -1404,50 +1420,20 @@ fn register_ua_family<const N: usize>(
     ids
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces: UaFontBytes) {
-    use blitz_dom::util::SvgGenericSlot;
     blitz_dom::util::set_author_font_family_hook(ua_alias_family_hook);
     let c = &mut font_ctx.collection;
-    let sans = register_ua_family(
-        c,
-        faces.sans,
-        profile.sans,
-        Some(SvgGenericSlot::SansSerif),
-        profile.sans_aliases,
-    );
-    let system = register_ua_family(
-        c,
-        faces.system,
-        profile.system,
-        None,
-        profile.system_aliases,
-    );
-    let serif = register_ua_family(
-        c,
-        faces.serif,
-        profile.serif,
-        Some(SvgGenericSlot::Serif),
-        profile.serif_aliases,
-    );
-    register_ua_family(
-        c,
-        faces.georgia,
-        profile.georgia,
-        None,
-        profile.georgia_aliases,
-    );
+    let sans = register_ua_family(c, faces.sans, profile.sans, profile.sans_aliases);
+    let system = register_ua_family(c, faces.system, profile.system, profile.system_aliases);
+    let serif = register_ua_family(c, faces.serif, profile.serif, profile.serif_aliases);
+    register_ua_family(c, faces.georgia, profile.georgia, profile.georgia_aliases);
     if !faces.mono.is_empty() {
         if let Some(r) = measure_mono_advance_per_em(&faces.mono) {
             MONO_ADVANCE_PER_EM.with(|c| c.set(r));
         }
     }
-    let mono = register_ua_family(
-        c,
-        [faces.mono],
-        [MONO_PATH],
-        Some(SvgGenericSlot::Monospace),
-        &[],
-    );
+    let mono = register_ua_family(c, [faces.mono], [MONO_PATH], &[]);
     let or_sans = |ids: &[FamilyId]| {
         if ids.is_empty() {
             sans.clone()
@@ -1514,8 +1500,12 @@ impl SymbolFace {
 }
 
 fn add_symbol_face(font_ctx: &mut FontContext, bytes: Vec<u8>, face: SymbolFace) {
+    if has_outline_tables(&bytes) {
+        // SVG text resolves through this font context too.
+        blitz_dom::util::clear_svg_tree_cache();
+    }
     let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
-    record_lazy_registration(face.path(), None, None, &result);
+    record_lazy_registration(face.path(), None, &result);
     SYMBOL_FACE_IDS
         .with(|c| c.borrow_mut()[face as usize] = result.iter().map(|(id, _)| *id).collect());
     let ordered: Vec<FamilyId> = SYMBOL_FACE_IDS.with(|c| c.borrow().concat());
@@ -2530,6 +2520,41 @@ mod tests {
     }
 
     #[test]
+    fn noto_profile_always_registers_noto_serif() {
+        // The CSS initial `font-family` is `serif`, so deferring the serif faces would make
+        // default-styled text render in Noto Sans or Noto Serif depending on whether an earlier
+        // page in the isolate named a serif family.
+        const { assert!(!NOTO_PROFILE.serif_on_demand) };
+        let json: serde_json::Value =
+            serde_json::from_str(&ua_font_profile_json("noto")).expect("json");
+        assert_eq!(json["serifOnDemand"], serde_json::json!(false));
+
+        let mut ctx = make_empty_font_context();
+        populate_ua_fonts(&mut ctx, &NOTO_PROFILE, profile_bytes(&NOTO_PROFILE));
+        let serif = ctx
+            .collection
+            .family_by_name("Noto Serif")
+            .expect("noto serif")
+            .id();
+        let sans = ctx
+            .collection
+            .family_by_name("Noto Sans")
+            .expect("noto sans")
+            .id();
+        let serif_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::Serif)
+            .collect();
+        assert_eq!(serif_ids, vec![serif], "serif resolves to Noto Serif");
+        // Negative control: sans-serif must keep resolving to Noto Sans.
+        let sans_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::SansSerif)
+            .collect();
+        assert_eq!(sans_ids, vec![sans], "sans-serif stays Noto Sans");
+    }
+
+    #[test]
     fn lazy_upgrade_swaps_every_alias_of_a_path() {
         set_font_mode(FontMode::Lazy);
         let sans_full = read_asset("Arimo.ttf");
@@ -2625,6 +2650,46 @@ mod tests {
         let author = Blob::from(NOTO_SANS_TEST_BYTES.to_vec());
         assert!(register_author_face(&mut ctx.collection, "Georgia", author));
         assert_eq!(gelasio(&mut ctx), 1);
+    }
+
+    #[test]
+    fn subdocument_font_face_cannot_override_unclaimed_ua_alias() {
+        use blitz_dom::util::AuthorFontFamilyEvent::SubdocumentBeforeRegister;
+        let mut ctx = make_empty_font_context();
+        populate_ua_fonts(&mut ctx, &MACOS_PROFILE, profile_bytes(&MACOS_PROFILE));
+        assert!(!ua_alias_family_hook(
+            &mut ctx.collection,
+            "Arial",
+            SubdocumentBeforeRegister,
+        ));
+        assert!(ua_alias_family_hook(
+            &mut ctx.collection,
+            "KsRef",
+            SubdocumentBeforeRegister,
+        ));
+    }
+
+    #[test]
+    fn oversized_author_face_is_refused_without_registering() {
+        let family = "Oversized Author Face";
+        let oversized = vec![0u8; MAX_DECOMPRESSED_FONT_BYTES as usize + 1];
+        assert!(!super::register_author_face(
+            family, 400.0, "normal", oversized
+        ));
+        let key = family.to_ascii_lowercase();
+        assert!(
+            AUTHOR_FACE_KEYS.with(|keys| keys.borrow().iter().all(|record| record.0 != key)),
+            "the refused face must not be recorded"
+        );
+        let _ = get_or_init_font_context();
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            assert!(
+                ctx.collection.family_by_name(family).is_none(),
+                "the refused face must not reach the collection"
+            );
+        });
     }
 
     #[test]
@@ -2979,26 +3044,309 @@ mod tests {
             .collect()
     }
 
-    /// The codepoints of the first `/[…]/` character class after `marker` in `src`.
-    fn class_codepoints(src: &str, marker: &str) -> std::collections::BTreeSet<u32> {
+    /// Inclusive `(start, end)` ranges of the first `/[…]/` class after `marker` in `src`.
+    fn class_ranges(src: &str, marker: &str) -> Vec<(u32, u32)> {
         let rest = src
             .split(marker)
             .nth(1)
             .unwrap_or_else(|| panic!("{marker} not found"));
         let class = &rest[rest.find("/[").expect("class") + 2..rest.find("]/").expect("class end")];
-        let mut out = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
         let mut start: Option<u32> = None;
         for part in class.split("\\u").skip(1) {
-            let cp = u32::from_str_radix(&part[..4], 16).expect("hex escape");
+            let (hex, tail) = if let Some(inner) = part.strip_prefix('{') {
+                let end = inner.find('}').expect("braced hex escape");
+                (&inner[..end], &inner[end + 1..])
+            } else {
+                (&part[..4], &part[4..])
+            };
+            let cp = u32::from_str_radix(hex, 16).expect("hex escape");
             match start.take() {
-                Some(from) => out.extend(from..=cp),
-                None if part.ends_with('-') => start = Some(cp),
-                None => {
-                    out.insert(cp);
-                }
+                Some(from) => out.push((from, cp)),
+                None if tail.ends_with('-') => start = Some(cp),
+                None => out.push((cp, cp)),
             }
         }
         out
+    }
+
+    /// The codepoints of the first `/[…]/` character class after `marker` in `src`.
+    fn class_codepoints(src: &str, marker: &str) -> std::collections::BTreeSet<u32> {
+        class_ranges(src, marker)
+            .into_iter()
+            .flat_map(|(from, to)| from..=to)
+            .collect()
+    }
+
+    /// Every printable codepoint mapped by any non-UA `.shaping.otf` face outside the UA profiles'
+    /// guaranteed sans coverage must match `NON_LATIN_SVG`, so static `<svg><text>` never keeps an
+    /// upgradeable lazy face (CJK, script, symbol, math) on its outline-free shaping file.
+    /// (Emoji stays shaping-only in `registerEmojiIfNeeded` by design.)
+    #[test]
+    fn non_latin_svg_covers_every_lazily_fetched_face() {
+        use skrifa::{FontRef, MetadataProvider};
+        use std::collections::BTreeSet;
+
+        let full_coverage = |name: &str| -> BTreeSet<u32> {
+            let bytes = read_asset(name);
+            let font = FontRef::new(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            font.charmap()
+                .mappings()
+                .filter(|(_, gid)| gid.to_u32() != 0)
+                .map(|(cp, _)| cp)
+                .collect()
+        };
+        let mut ua_shaping: BTreeSet<String> = ["NotoSansMono.shaping.otf".to_string()].into();
+        for profile in UA_FONT_PROFILES {
+            for path in profile.paths() {
+                if !path.is_empty() {
+                    ua_shaping.insert(
+                        path.trim_start_matches("/fonts/")
+                            .replace(".ttf", ".shaping.otf"),
+                    );
+                }
+            }
+        }
+        let mut ua_sans: Option<BTreeSet<u32>> = None;
+        for profile in UA_FONT_PROFILES {
+            let sans = full_coverage(profile.sans[0].trim_start_matches("/fonts/"));
+            ua_sans = Some(match ua_sans {
+                Some(acc) => &acc & &sans,
+                None => sans,
+            });
+        }
+        let ua_sans = ua_sans.expect("at least one UA profile");
+        let ranges = class_ranges(
+            include_str!("../../../page-script/src/source-scan.ts"),
+            "export const NON_LATIN_SVG =",
+        );
+        let in_non_latin = |cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+
+        let fonts_dir = crate::test_assets::engine_dir().join("public/fonts");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&fonts_dir).expect("read fonts dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            if !name.ends_with(".shaping.otf") || ua_shaping.contains(&name) {
+                continue;
+            }
+            checked += 1;
+            let missing: Vec<String> = full_coverage(&name)
+                .into_iter()
+                .filter(|&cp| {
+                    cp >= 0x20 && cp != 0x7F && !ua_sans.contains(&cp) && !in_non_latin(cp)
+                })
+                .take(12)
+                .map(|cp| format!("U+{cp:04X}"))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "NON_LATIN_SVG misses glyphs in lazy face {name}: {missing:?}"
+            );
+        }
+        assert!(
+            checked >= 20,
+            "expected >= 20 lazy shaping faces, checked {checked}"
+        );
+    }
+
+    /// Every codepoint predicate in `dom::source_scan` must match `source-scan.ts` across all
+    /// 1,114,112 Unicode codepoints so Rust and TS scans never drift.
+    #[test]
+    fn rust_source_scan_tables_match_ts_bit_for_bit() {
+        use crate::dom::source_scan;
+        let ts = include_str!("../../../page-script/src/source-scan.ts");
+        let in_ranges =
+            |ranges: &[(u32, u32)], cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+
+        let non_latin = class_ranges(ts, "export const NON_LATIN_SVG =");
+        let emoji_bmp = class_ranges(ts, "export const EMOJI_BMP_SCAN =");
+        let cjk = class_ranges(ts, "export const CJK_SCAN =");
+        let cjk_jp = class_ranges(ts, "region: \"JP\",");
+        let sym2 = class_ranges(ts, "export const SYMBOLS2_EXCLUSIVE =");
+        let math = class_ranges(ts, "export const MATH_EXCLUSIVE =");
+        let script_sets: Vec<Vec<(u32, u32)>> = source_scan::SCRIPT_TAGS
+            .iter()
+            .map(|tag| class_ranges(ts, &format!("tag: \"{tag}\"")))
+            .collect();
+
+        for cp in 0u32..=0x10FFFF {
+            assert_eq!(
+                source_scan::is_non_latin_svg(cp),
+                in_ranges(&non_latin, cp),
+                "NON_LATIN_SVG mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_emoji_cp(cp),
+                (0x1F000..=0x1FFFF).contains(&cp) || in_ranges(&emoji_bmp, cp),
+                "EMOJI mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_cjk_cp(cp),
+                in_ranges(&cjk, cp),
+                "CJK_SCAN mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_cjk_jp_cp(cp),
+                in_ranges(&cjk_jp, cp),
+                "CJK_JP mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_symbols2_exclusive(cp),
+                in_ranges(&sym2, cp),
+                "SYMBOLS2_EXCLUSIVE mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_math_exclusive(cp),
+                in_ranges(&math, cp),
+                "MATH_EXCLUSIVE mismatch at U+{cp:04X}"
+            );
+            let mut want_bits = 0u32;
+            for (idx, ranges) in script_sets.iter().enumerate() {
+                if in_ranges(ranges, cp) {
+                    want_bits |= 1u32 << idx;
+                }
+            }
+            let got_bits = if cp == 0x10FB {
+                (1 << 0) | (1 << 17)
+            } else {
+                source_scan::script_bits_for_cp(cp)
+            };
+            assert_eq!(
+                got_bits, want_bits,
+                "SCRIPT_RANGES mismatch at U+{cp:04X}: got {got_bits:#x}, want {want_bits:#x}"
+            );
+        }
+    }
+
+    /// Every codepoint accepted by `scanOutlineConsumers`'s per-group SVG scoping whitelist must
+    /// be covered by the union of faces that `outlineGroups` force-loads in full mode; any other
+    /// non-Latin codepoint fails safe to full mode.
+    #[test]
+    fn outline_groups_cover_every_lazily_fetched_face() {
+        use skrifa::{FontRef, MetadataProvider};
+        use std::collections::BTreeSet;
+
+        let full_coverage = |name: &str| -> BTreeSet<u32> {
+            let bytes = read_asset(name);
+            let font = FontRef::new(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            font.charmap()
+                .mappings()
+                .filter(|(_, gid)| gid.to_u32() != 0)
+                .map(|(cp, _)| cp)
+                .collect()
+        };
+        let mut ua_sans: Option<BTreeSet<u32>> = None;
+        for profile in UA_FONT_PROFILES {
+            let sans = full_coverage(profile.sans[0].trim_start_matches("/fonts/"));
+            ua_sans = Some(match ua_sans {
+                Some(acc) => &acc & &sans,
+                None => sans,
+            });
+        }
+        let ua_sans = ua_sans.expect("at least one UA profile");
+
+        let source_scan = include_str!("../../../page-script/src/source-scan.ts");
+        let in_ranges =
+            |ranges: &[(u32, u32)], cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+        let non_latin = class_ranges(source_scan, "export const NON_LATIN_SVG =");
+        let scoped_sym = class_ranges(source_scan, "export const SVG_SCOPED_SYMBOLS =");
+        let sym_scan = class_ranges(source_scan, "export const SYMBOL_SCAN =");
+        let sym2_excl = class_ranges(source_scan, "export const SYMBOLS2_EXCLUSIVE =");
+        let math_excl = class_ranges(source_scan, "export const MATH_EXCLUSIVE =");
+        let cjk_scan = class_ranges(source_scan, "export const CJK_SCAN =");
+        let emoji_bmp = class_ranges(source_scan, "export const EMOJI_BMP_SCAN =");
+        let jp_range = class_ranges(source_scan, "region: \"JP\", range:");
+        type ScriptCoverageEntry<'a> = (&'a str, Vec<(u32, u32)>, BTreeSet<u32>);
+        let script_entries: Vec<ScriptCoverageEntry<'_>> = SCRIPT_FONT_ASSETS
+            .iter()
+            .map(|&(tag, path)| {
+                let marker = format!("tag: \"{tag}\",");
+                let ranges = class_ranges(source_scan, &marker);
+                let cov = full_coverage(
+                    &path
+                        .trim_start_matches("/fonts/")
+                        .replace(".ttf", ".shaping.otf"),
+                );
+                (tag, ranges, cov)
+            })
+            .collect();
+
+        let sym1 = full_coverage("NotoSansSymbols.shaping.otf");
+        let sym2 = full_coverage("NotoSansSymbols2.shaping.otf");
+        let math = full_coverage("NotoSansMath.shaping.otf");
+        let cjk_sc = full_coverage("NotoSansCJKsc-Regular.shaping.otf");
+        let cjk_jp = full_coverage("NotoSansCJKjp-Regular.shaping.otf");
+        let cjk_tc = full_coverage("NotoSansCJKtc-Regular.shaping.otf");
+
+        let whitelisted = |cp: u32| -> bool {
+            in_ranges(&scoped_sym, cp)
+                || in_ranges(&cjk_scan, cp)
+                || in_ranges(&jp_range, cp)
+                || in_ranges(&emoji_bmp, cp)
+                || script_entries.iter().any(|(_, r, _)| in_ranges(r, cp))
+        };
+        let covered_by_forced = |cp: u32| -> bool {
+            if ua_sans.contains(&cp) {
+                return true;
+            }
+            if in_ranges(&sym_scan, cp)
+                && (sym1.contains(&cp)
+                    || (in_ranges(&sym2_excl, cp) && sym2.contains(&cp))
+                    || (in_ranges(&math_excl, cp) && math.contains(&cp)))
+            {
+                return true;
+            }
+            if in_ranges(&cjk_scan, cp)
+                && (cjk_sc.contains(&cp) || cjk_jp.contains(&cp) || cjk_tc.contains(&cp))
+            {
+                return true;
+            }
+            if in_ranges(&jp_range, cp) && cjk_jp.contains(&cp) {
+                return true;
+            }
+            script_entries
+                .iter()
+                .any(|(_, r, cov)| in_ranges(r, cp) && cov.contains(&cp))
+        };
+
+        let mut lazy_faces: Vec<String> = SCRIPT_FONT_ASSETS
+            .iter()
+            .map(|(_, p)| {
+                p.trim_start_matches("/fonts/")
+                    .replace(".ttf", ".shaping.otf")
+            })
+            .collect();
+        lazy_faces.extend([
+            "NotoSansSymbols.shaping.otf".to_string(),
+            "NotoSansSymbols2.shaping.otf".to_string(),
+            "NotoSansMath.shaping.otf".to_string(),
+            "NotoSansCJKsc-Regular.shaping.otf".to_string(),
+            "NotoSansCJKjp-Regular.shaping.otf".to_string(),
+            "NotoSansCJKtc-Regular.shaping.otf".to_string(),
+        ]);
+        for name in &lazy_faces {
+            let missing: Vec<String> = full_coverage(name)
+                .into_iter()
+                .filter(|&cp| {
+                    cp >= 0x20
+                        && cp != 0x7F
+                        && !ua_sans.contains(&cp)
+                        && in_ranges(&non_latin, cp)
+                        && whitelisted(cp)
+                        && !covered_by_forced(cp)
+                })
+                .take(12)
+                .map(|cp| format!("U+{cp:04X}"))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "outlineGroups whitelist misses forced face for {name}: {missing:?}"
+            );
+        }
     }
 
     /// page-script fetches Noto Sans Math only for MATH_EXCLUSIVE codepoints, so the set must

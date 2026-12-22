@@ -28,7 +28,7 @@ so you can use it with CDP clients such as Puppeteer.
   wasm-bindgen, and binaryen itself.
 - Node.js 22 or newer
 - pnpm 9.15.4, which the repository pins in `package.json`
-- On macOS, GNU tar (`brew install gnu-tar`)
+- On macOS, the Apple developer tools and macOS SDK
 - On Linux, GCC with the libstdc++ development files (`sudo apt install g++`
   on Debian and Ubuntu). Without them the first Rust host tool fails to link
   with `cannot find -lstdc++`.
@@ -76,30 +76,21 @@ KITESURF_PORT=8799 pnpm run dev
 
 ### Run many navigations locally
 
-Each navigation starts a new page isolate and stops the previous one. A local
-engine keeps a stopped isolate in memory until the engine's garbage collector
-runs. If you run many navigations in parallel, these isolates can use many
-gigabytes of memory.
+Each navigation starts a new page isolate and stops the previous one.
+`pnpm run dev` starts the runtime with the V8 flag `--no-flush-liftoff-code`.
+Without it, each new page isolate compiles the engine's wasm again, and the old
+compiled code stays in memory. In one Playwright test without the flag, each
+page took 50% longer and the engine used more than twice the memory.
 
-`pnpm run dev` starts the runtime with the V8 flag `--expose-gc`. The engine
-then runs garbage collection after it stops a page isolate. Pages do not get
-`gc()`. In one test, five parallel connections loaded 940 pages in total.
-Without the flag, the runtime stopped with a V8 out-of-memory error after about
-300 pages. With the flag, all 940 pages loaded and memory stayed below 4 GB.
-
-`pnpm run dev` also sets `--no-flush-liftoff-code`. Without it, each new page
-isolate compiles the engine's wasm again, and the old compiled code stays in
-memory.
-
-If you start `wrangler dev` directly, for example in a container, set the flags
+If you start `wrangler dev` directly, for example in a container, set the flag
 yourself. Run this from `packages/engine` and add your other options:
 
 ```bash
-MINIFLARE_WORKERD_V8_FLAGS="--expose-gc --no-flush-liftoff-code" wrangler dev --env local
+MINIFLARE_WORKERD_V8_FLAGS="--no-flush-liftoff-code" wrangler dev --env local
 ```
 
 If you set `MINIFLARE_WORKERD_V8_FLAGS` for `pnpm run dev`, your value replaces
-the default. Include both flags in it.
+the default. Include `--no-flush-liftoff-code` in it.
 
 ## Run with Docker
 
@@ -369,6 +360,27 @@ paths in `.oxfmtrc.json`.
 the source tree, where `wrangler dev` reads them. Other targets run directly,
 for example `bazel test //tests/e2e:gate` for the full e2e suite. Another Bazel
 workspace can depend on this repository as a module.
+
+### Profile the engine on workerd
+
+```bash
+pnpm run profile:core         # 10 documents
+pnpm run profile:core 100     # longer run
+```
+
+Miniflare starts the engine on a temporary loopback port. A Rust CDP client
+loads the [article fixture](packages/engine/test/fixtures-worker/assets/bench-static.html),
+narrows the page with JavaScript, reads layout metrics and captures a PNG.
+The engine, page and renderer run in workerd. No external site is needed.
+
+[Hotpath](https://hotpath.rs) times CDP round trips, including serialization
+and WebSocket traffic, not individual Wasm functions. The memory line shows
+the highest PageScript Wasm peak during mutation through screenshot, that
+document's post-load baseline and the growth above it. It excludes the
+engine and renderer isolates.
+
+See [Profiling the engine](docs/PROFILING.md) to adapt the workload, save
+JSON reports and compare a change against a baseline.
 
 ## Technology stack
 

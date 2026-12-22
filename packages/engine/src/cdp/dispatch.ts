@@ -14,7 +14,7 @@ import type {
   TargetState,
 } from "./types.ts";
 import type { RequestBlocker } from "../request-blocker.ts";
-import { CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
+import { CdpInvalidParams, CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
 import { CDP_COMMAND_UNHANDLED } from "./types.ts";
 import {
   targetDomain,
@@ -36,7 +36,7 @@ import { domStorageDomain } from "./dom-storage.ts";
 import { debuggerDomain } from "./debugger.ts";
 import { cssDomain } from "./css.ts";
 import { accessibilityDomain } from "./accessibility.ts";
-import { sessionOf } from "./page-session.ts";
+import { sessionOf, stubQueryDom } from "./page-session.ts";
 import { clampViewport, normalizeDeviceScaleFactor } from "./viewport.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
@@ -250,6 +250,10 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
     ctx.browser.networkEvents.drain();
     if (err instanceof CdpMethodNotFound) return methodNotFound(req);
     const message = err instanceof Error ? err.message : String(err);
+    // Chrome answers a rejected parameter with -32602, not the generic -32000.
+    if (err instanceof CdpInvalidParams) {
+      return { id: req.id, error: { code: -32602, message }, sessionId: req.sessionId };
+    }
     return {
       id: req.id,
       error: { code: -32000, message },
@@ -366,6 +370,25 @@ const emulationDomain = defineDomain("Emulation", {
       if (!target) return {};
       target.userAgentOverride =
         typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      return {};
+    },
+
+    "Emulation.setScriptExecutionDisabled": async ({ ctx, target }, req) => {
+      if (!target) return {};
+      const disabled = req.params?.value === true;
+      target.scriptExecutionDisabled = disabled;
+      await sessionOf(ctx, target).callIfLive.setScriptExecutionDisabled({ disabled });
+      const childUpdates: Array<Promise<unknown>> = [];
+      for (const frame of target.frames.values()) {
+        if (frame.pageScript && !frame.detached) {
+          childUpdates.push(
+            stubQueryDom(frame.pageScript, "setScriptExecutionDisabled", { disabled }).catch(
+              () => {},
+            ),
+          );
+        }
+      }
+      if (childUpdates.length > 0) await Promise.allSettled(childUpdates);
       return {};
     },
   },

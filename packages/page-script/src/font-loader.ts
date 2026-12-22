@@ -21,17 +21,32 @@ import {
   uaFontProfile,
 } from "./wasm-glue.js";
 import { NativePromise } from "./native-scheduling.ts";
-import { startupFontDefer, startupFontProfile, startupPixelFree } from "./startup-probe.ts";
 import {
+  startupFontDefer,
+  startupFontProfile,
+  startupInlinedFonts,
+  startupPixelFree,
+} from "./startup-probe.ts";
+import {
+  CJK_FONT_PATH,
+  CJK_REGION_FILES,
   CJK_REGION_SCANS,
   CJK_SCAN,
+  CJK_SHAPING_PATH,
   EMOJI_BMP_SCAN,
+  EMOJI_FONT_PATH,
+  EMOJI_SHAPING_PATH,
   MATH_EXCLUSIVE,
+  MATH_FONT_PATH,
+  MONO_FONT_PATH,
+  SCRIPT_FONT_FILES,
   SCRIPT_RANGES,
+  shapingFontPath,
+  SYMBOL_FONT_PATHS,
   SYMBOLS2_EXCLUSIVE,
   SYMBOL_SCAN,
 } from "./source-scan.ts";
-import type { SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
+import type { SourceFontScan, SourceOutlineGroups } from "@kitesurf/jsrpc-types/page-script";
 
 let pending: Promise<void> | null = null;
 
@@ -96,13 +111,11 @@ function uaFacePaths(wantSerif: boolean): string[] {
   );
 }
 
-const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";
-
 const EMPTY_FACE = new Uint8Array(0);
 
 function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
   const face = (i: number): Uint8Array => faces[i] ?? EMPTY_FACE;
-  return register_ua_fonts(
+  const ok = register_ua_fonts(
     face(0),
     face(1),
     face(2),
@@ -115,19 +128,8 @@ function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
     mono,
     activeUaFontProfile().name,
   );
+  return ok;
 }
-
-const SYMBOL_FONT_PATHS = ["/fonts/NotoSansSymbols.ttf", "/fonts/NotoSansSymbols2.ttf"];
-
-const MATH_FONT_PATH = "/fonts/NotoSansMath.ttf";
-
-const EMOJI_FONT_PATH = "/fonts/noto-color-emoji.woff2";
-
-const CJK_FONT_PATH = "/fonts/NotoSansCJKsc-Regular.woff2";
-
-const EMOJI_SHAPING_PATH = "/fonts/noto-color-emoji.shaping.otf";
-
-const CJK_SHAPING_PATH = "/fonts/NotoSansCJKsc-Regular.shaping.otf";
 
 let cjkPending: Promise<void> | null = null;
 
@@ -137,10 +139,6 @@ interface CjkRegionFont {
   shapingPath: string;
   range?: RegExp;
 }
-const CJK_REGION_FILES: Record<string, string> = {
-  JP: "NotoSansCJKjp-Regular",
-  TC: "NotoSansCJKtc-Regular",
-};
 const CJK_REGION_FONTS: CjkRegionFont[] = CJK_REGION_SCANS.map(({ region, range }) => {
   const file = CJK_REGION_FILES[region];
   if (!file) throw new Error(`[kitesurf-fonts] no face file for CJK region ${region}`);
@@ -164,13 +162,40 @@ function registerSymbolsIfNeeded(wantSymbols2: boolean): Promise<void> {
   if (wantSymbols2) symbols2Demanded = true;
   symbolPending = (async () => {
     try {
-      const fontFetches = [fetchFaceBytes(SYMBOL_FONT_PATHS[0])];
-      if (wantSymbols2) fontFetches.push(fetchFaceBytes(SYMBOL_FONT_PATHS[1]));
+      if (upgradePending) await upgradePending.catch(() => {});
+      const force0 = forceFullFor({ face: "symbols" });
+      const force1 = forceFullFor({ face: "symbols2" });
+      const fontFetches = [
+        fetchShapingOrFull(SYMBOL_FONT_PATHS[0], shapingVariant(SYMBOL_FONT_PATHS[0]), force0),
+      ];
+      if (wantSymbols2) {
+        fontFetches.push(
+          fetchShapingOrFull(SYMBOL_FONT_PATHS[1], shapingVariant(SYMBOL_FONT_PATHS[1]), force1),
+        );
+      }
       const fetchedFonts = await Promise.all(fontFetches);
       await uaFacesRegistered();
-      const symbols = fetchedFonts[0];
-      const symbols2 = wantSymbols2 ? fetchedFonts[1] : new Uint8Array(0);
-      register_symbol_fonts(symbols, symbols2);
+      let ready0 = fetchedFonts[0];
+      let ready1 = wantSymbols2 ? fetchedFonts[1] : null;
+      while (
+        (!ready0.isFull || (ready1 !== null && !ready1.isFull)) &&
+        (upgradePending !== null || fontLoaderMode() === "full")
+      ) {
+        [ready0, ready1] = await Promise.all([
+          resolveFullFace(ready0, SYMBOL_FONT_PATHS[0]),
+          ready1 !== null ? resolveFullFace(ready1, SYMBOL_FONT_PATHS[1]) : Promise.resolve(null),
+        ]);
+      }
+      const symbols = ready0.bytes;
+      const symbols2 = ready1 ? ready1.bytes : EMPTY_FACE;
+      const full0 = force0 || ready0.isFull;
+      const full1 = wantSymbols2 && (force1 || (ready1 !== null && ready1.isFull));
+      if (wantSymbols2 && full0 !== full1) {
+        registerWithSessionMode(full0, !full0, () => register_symbol_fonts(symbols, EMPTY_FACE));
+        registerWithSessionMode(full1, !full1, () => register_symbol_fonts(EMPTY_FACE, symbols2));
+      } else {
+        registerWithSessionMode(full0, !full0, () => register_symbol_fonts(symbols, symbols2));
+      }
       console.log(
         `[kitesurf-fonts] registered ${wantSymbols2 ? 2 : 1} symbol font(s) (${symbols.byteLength + symbols2.byteLength} bytes)`,
       );
@@ -189,10 +214,18 @@ function registerSymbols2IfNeeded(): Promise<void> {
   if (symbols2Pending) return symbols2Pending;
   symbols2Pending = (async () => {
     try {
+      if (upgradePending) await upgradePending.catch(() => {});
       if (symbolPending) await symbolPending.catch(() => {});
-      const symbols2 = await fetchFaceBytes(SYMBOL_FONT_PATHS[1]);
-      register_symbol_fonts(new Uint8Array(0), symbols2);
-      console.log(`[kitesurf-fonts] registered Symbols 2 (${symbols2.byteLength} bytes)`);
+      const byteLength = await loadShapingFace(
+        SYMBOL_FONT_PATHS[1],
+        shapingVariant(SYMBOL_FONT_PATHS[1]),
+        (symbols2) => {
+          register_symbol_fonts(EMPTY_FACE, symbols2);
+          return symbols2.byteLength;
+        },
+        forceFullFor({ face: "symbols2" }),
+      );
+      console.log(`[kitesurf-fonts] registered Symbols 2 (${byteLength} bytes)`);
     } catch (e) {
       console.warn("[kitesurf-fonts] Symbols 2 registration failed:", String(e));
       symbols2Pending = null;
@@ -206,10 +239,16 @@ function registerMathIfNeeded(): Promise<void> {
   if (mathPending) return mathPending;
   mathPending = (async () => {
     try {
-      const math = await fetchFaceBytes(MATH_FONT_PATH);
-      await uaFacesRegistered();
-      register_math_font(math);
-      console.log(`[kitesurf-fonts] registered math face (${math.byteLength} bytes)`);
+      const byteLength = await loadShapingFace(
+        MATH_FONT_PATH,
+        shapingVariant(MATH_FONT_PATH),
+        (math) => {
+          register_math_font(math);
+          return math.byteLength;
+        },
+        forceFullFor({ face: "math" }),
+      );
+      console.log(`[kitesurf-fonts] registered math face (${byteLength} bytes)`);
     } catch (e) {
       console.warn("[kitesurf-fonts] math registration failed:", String(e));
       mathPending = null;
@@ -233,29 +272,6 @@ interface ScriptFont {
   path: string;
   range: RegExp;
 }
-const SCRIPT_FONT_FILES: Record<string, string> = {
-  // Noto Sans for the Latin codepoints a profile's UA faces lack; only when the profile asks.
-  Latn: "NotoSans.ttf",
-  Arab: "NotoSansArabic.ttf",
-  Hebr: "NotoSansHebrew.ttf",
-  Deva: "NotoSansDevanagari.ttf",
-  Thai: "NotoSansThai.ttf",
-  Beng: "NotoSansBengali.ttf",
-  Taml: "NotoSansTamil.ttf",
-  Ethi: "NotoSansEthiopic.ttf",
-  Guru: "NotoSansGurmukhi.ttf",
-  Gujr: "NotoSansGujarati.ttf",
-  Knda: "NotoSansKannada.ttf",
-  Mlym: "NotoSansMalayalam.ttf",
-  Telu: "NotoSansTelugu.ttf",
-  Sinh: "NotoSansSinhala.ttf",
-  Mymr: "NotoSansMyanmar.ttf",
-  Khmr: "NotoSansKhmer.ttf",
-  Laoo: "NotoSansLao.ttf",
-  Geor: "NotoSansGeorgian.ttf",
-  Armn: "NotoSansArmenian.ttf",
-  Hang: "NotoSansKR.ttf",
-};
 const SCRIPT_FONTS: ScriptFont[] = SCRIPT_RANGES.map(({ tag, range }) => {
   const file = SCRIPT_FONT_FILES[tag];
   if (!file) throw new Error(`[kitesurf-fonts] no face file for script ${tag}`);
@@ -273,10 +289,16 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
   if (existing) return existing;
   const registrationPromise = (async () => {
     try {
-      const bytes = await fetchFaceBytes(scriptFont.path);
-      await uaFacesRegistered();
-      register_script_font(bytes, scriptFont.tag);
-      console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${bytes.byteLength} bytes)`);
+      const byteLength = await loadShapingFace(
+        scriptFont.path,
+        shapingVariant(scriptFont.path),
+        (bytes) => {
+          register_script_font(bytes, scriptFont.tag);
+          return bytes.byteLength;
+        },
+        forceFullFor({ script: scriptFont.tag }),
+      );
+      console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${byteLength} bytes)`);
     } catch (e) {
       console.warn(`[kitesurf-fonts] ${scriptFont.tag} registration failed:`, String(e));
       scriptPending.delete(scriptFont.tag);
@@ -288,6 +310,10 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
 }
 
 async function fetchBytes(path: string): Promise<Uint8Array> {
+  const inlined = startupInlinedFonts?.[path];
+  if (inlined) {
+    return new Uint8Array(inlined);
+  }
   const response = await fetch(ASSET_HOST + path);
   if (!response.ok) {
     throw new Error(`[kitesurf-fonts] ${path}: HTTP ${response.status} ${response.statusText}`);
@@ -296,28 +322,152 @@ async function fetchBytes(path: string): Promise<Uint8Array> {
 }
 
 function shapingVariant(path: string): string {
-  return path.replace(/\.ttf$/, ".shaping.otf");
+  return shapingFontPath(path);
 }
 
-// The CJK faces ship as a WOFF2 full file and a separate outline-free shaping file. A full-mode
-// page (canvas or SVG text) needs outlines, so it skips the shaping file.
-function fetchCjkBytes(path: string, shapingPath: string): Promise<Uint8Array> {
-  if (fontLoaderMode() === "full") return fetchBytes(path);
-  return fetchBytes(shapingPath).catch(() => fetchBytes(path));
+interface FetchedFace {
+  bytes: Uint8Array;
+  isFull: boolean;
 }
 
-// An upgrade that finished while a lazy fetch was in flight never swaps that face, so a shaping
-// file that lands after the switch to full is replaced by the full file before it registers.
-async function fetchCjkFace(path: string, shapingPath: string): Promise<Uint8Array> {
-  const startedLazy = fontLoaderMode() === "lazy";
-  const bytes = await fetchCjkBytes(path, shapingPath);
-  return startedLazy && fontLoaderMode() === "full" ? fetchBytes(path) : bytes;
+async function fetchShapingOrFull(
+  path: string,
+  shapingPath: string,
+  forceFull = false,
+): Promise<FetchedFace> {
+  if (fontLoaderMode() === "full" || forceFull) {
+    return { bytes: await fetchBytes(path), isFull: true };
+  }
+  let isFull = false;
+  const bytes = await fetchBytes(shapingPath).catch(() => {
+    isFull = true;
+    return fetchBytes(path);
+  });
+  return { bytes, isFull };
+}
+
+// Re-fetches full outlines if the page promoted to Full while a shaping fetch was in flight or
+// parked behind UA registration, without double-fetching when fallback already loaded full bytes.
+async function resolveFullFace(fetched: FetchedFace, path: string): Promise<FetchedFace> {
+  if (fetched.isFull) return fetched;
+  if (upgradePending) await upgradePending.catch(() => {});
+  if (fontLoaderMode() === "full") return { bytes: await fetchBytes(path), isFull: true };
+  return fetched;
+}
+
+// Registers a face in the core mode its bytes need, restoring the session mode synchronously so a
+// fetched author webfont never sees Lazy mode and loses its outlines.
+function registerWithSessionMode<T>(full: boolean, shapingOnly: boolean, register: () => T): T {
+  const restoreLazy = full && fontMode === "lazy" && coreFlippedToLazy;
+  if (restoreLazy) {
+    try {
+      setFontShapingLazy(false);
+    } catch {}
+  }
+  const temporaryLazy = shapingOnly && fontMode === "lazy" && !coreFlippedToLazy;
+  if (temporaryLazy) {
+    try {
+      setFontShapingLazy(true);
+      lazyFacesRecorded = true;
+    } catch {}
+  }
+  try {
+    return register();
+  } finally {
+    if (temporaryLazy) {
+      try {
+        setFontShapingLazy(false);
+      } catch {}
+    }
+    if (restoreLazy && fontMode === "lazy" && coreFlippedToLazy) {
+      try {
+        setFontShapingLazy(true);
+      } catch {}
+    }
+  }
+}
+
+// Re-fetches full outlines if the page promoted while a shaping face was in flight, then runs
+// `register` synchronously before any further microtask can start an upgrade.
+async function registerAfterSettle<T>(
+  fetched: FetchedFace,
+  path: string,
+  register: (bytes: Uint8Array) => T,
+  forceFull = false,
+): Promise<T> {
+  let ready = fetched;
+  while (!ready.isFull && (upgradePending !== null || fontLoaderMode() === "full")) {
+    ready = await resolveFullFace(ready, path);
+  }
+  const full = forceFull || ready.isFull;
+  return registerWithSessionMode(full, !full, () => register(ready.bytes));
+}
+
+async function loadShapingFace<T>(
+  path: string,
+  shapingPath: string,
+  register: (bytes: Uint8Array) => T,
+  forceFull = false,
+): Promise<T> {
+  if (upgradePending) await upgradePending.catch(() => {});
+  const ready = await fetchShapingOrFull(path, shapingPath, forceFull);
+  await uaFacesRegistered();
+  return registerAfterSettle(ready, path, register, forceFull);
 }
 
 let fontMode: "full" | "pixelFree" | "lazy" | null = null;
+let latinOutlinesFull = false;
+let svgOutlineGroups: SourceOutlineGroups | null = null;
+let latinTextUpgradeTried = false;
+let coreFlippedToLazy = false;
+let lazyFacesRecorded = false;
 
 export function fontLoaderMode(): "full" | "pixelFree" | "lazy" {
   return fontMode ?? "full";
+}
+
+function withCoreLazyCall<T>(run: () => T): T {
+  if (coreFlippedToLazy) return run();
+  let toggled = false;
+  try {
+    setFontShapingLazy(true);
+    toggled = true;
+  } catch {}
+  try {
+    return run();
+  } finally {
+    if (toggled) {
+      try {
+        setFontShapingLazy(false);
+      } catch {}
+    }
+  }
+}
+
+type OutlineGroupQuery =
+  | { face: "symbols" | "symbols2" | "math" | "cjk" }
+  | { region: string }
+  | { script: string };
+
+function forceFullFor(query: OutlineGroupQuery): boolean {
+  if (!svgOutlineGroups) return false;
+  if ("face" in query) return svgOutlineGroups[query.face];
+  if ("region" in query) return svgOutlineGroups.cjkRegions.includes(query.region);
+  return svgOutlineGroups.scripts.includes(query.script);
+}
+
+function outlineGroupsSparesAnyFace(scan: SourceFontScan): boolean {
+  const g = scan.outlineGroups;
+  if (!g) return false;
+  if (scan.cjk && !g.cjk) return true;
+  if (scan.cjkRegions.some((region) => !g.cjkRegions.includes(region))) return true;
+  if (scan.math && !g.math) return true;
+  if (scan.symbols && !g.symbols) return true;
+  if (scan.symbols2 && !g.symbols2) return true;
+  return SCRIPT_FONTS.some(
+    (font) =>
+      scan.scripts.includes(font.tag) && !g.scripts.includes(font.tag) && scriptFontActive(font),
+  );
 }
 
 function decideFontMode(scan: SourceFontScan | undefined): void {
@@ -326,19 +476,33 @@ function decideFontMode(scan: SourceFontScan | undefined): void {
     fontMode = "pixelFree";
     return;
   }
-  if (scan?.outline) {
+  if (scan?.outline && scan.outlineNonLatin) {
+    if (outlineGroupsSparesAnyFace(scan)) {
+      fontMode = "lazy";
+      latinOutlinesFull = true;
+      svgOutlineGroups = scan.outlineGroups ?? null;
+      return;
+    }
     fontMode = "full";
     return;
   }
   fontMode = "lazy";
+  if (scan?.outline) {
+    latinOutlinesFull = true;
+    return;
+  }
   try {
     setFontShapingLazy(true);
+    coreFlippedToLazy = true;
   } catch {}
 }
 
-async function fetchFaceBytes(path: string): Promise<Uint8Array> {
-  if (fontLoaderMode() === "full") return fetchBytes(path);
-  return fetchBytes(shapingVariant(path)).catch(() => fetchBytes(path));
+async function fetchFaceBytes(
+  path: string,
+  shapingPath = shapingVariant(path),
+): Promise<Uint8Array> {
+  const ready = await fetchShapingOrFull(path, shapingPath);
+  return registerAfterSettle(ready, path, (bytes) => bytes);
 }
 
 let upgradePending: Promise<void> | null = null;
@@ -361,48 +525,80 @@ export function upgradePendingPromise(): Promise<void> | null {
 export function upgradeToFullFonts(): Promise<void> | null {
   if (fontLoaderMode() !== "lazy") return upgradePending;
   if (upgradePending) return upgradePending;
+  if (!coreFlippedToLazy && !lazyFacesRecorded) {
+    fontMode = "full";
+    latinOutlinesFull = false;
+    svgOutlineGroups = null;
+    upgradePending = (async () => {
+      try {
+        await authorUpgradeHook?.();
+      } catch {}
+    })();
+    return upgradePending;
+  }
   upgradePending = (async () => {
     const startedAt =
       typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
-    let fontPaths: string[] = [];
-    try {
-      fontPaths = pendingLazyFontPaths();
-    } catch {}
-    const fetchedFonts = await Promise.all(
-      fontPaths.map(async (fontPath) => {
-        try {
-          return [fontPath, await fetchBytes(fontPath)] as const;
-        } catch (e) {
-          console.warn(`[kitesurf-fonts] upgrade fetch ${fontPath} failed:`, String(e));
-          return [fontPath, null] as const;
-        }
-      }),
-    );
+    let totalPaths = 0;
     let swappedCount = 0;
-    for (const [fontPath, fontBytes] of fetchedFonts) {
-      if (!fontBytes) continue;
-      try {
-        if (upgradeFontFace(fontPath, fontBytes)) swappedCount++;
-      } catch (e) {
-        console.warn(`[kitesurf-fonts] upgrade swap ${fontPath} failed:`, String(e));
-      }
-    }
-    try {
-      await authorUpgradeHook?.();
-    } catch {}
     let finished = false;
-    try {
-      finished = finishFontUpgrade();
-    } catch {}
+    const attempted = new Set<string>();
+    const nextPending = (): string[] => {
+      try {
+        return withCoreLazyCall(() => pendingLazyFontPaths()).filter(
+          (fontPath) => !attempted.has(fontPath),
+        );
+      } catch {
+        return [];
+      }
+    };
+    let fontPaths = nextPending();
+    for (let pass = 0; pass < 4; pass++) {
+      for (const fontPath of fontPaths) attempted.add(fontPath);
+      totalPaths += fontPaths.length;
+      const fetchedFonts = await Promise.all(
+        fontPaths.map(async (fontPath) => {
+          try {
+            return [fontPath, await fetchBytes(fontPath)] as const;
+          } catch (e) {
+            console.warn(`[kitesurf-fonts] upgrade fetch ${fontPath} failed:`, String(e));
+            return [fontPath, null] as const;
+          }
+        }),
+      );
+      for (const [fontPath, fontBytes] of fetchedFonts) {
+        if (!fontBytes) continue;
+        try {
+          if (withCoreLazyCall(() => upgradeFontFace(fontPath, fontBytes))) swappedCount++;
+        } catch (e) {
+          console.warn(`[kitesurf-fonts] upgrade swap ${fontPath} failed:`, String(e));
+        }
+      }
+      if (pass === 0) {
+        try {
+          await authorUpgradeHook?.();
+        } catch {}
+      }
+      try {
+        finished = withCoreLazyCall(() => finishFontUpgrade());
+      } catch {}
+      if (finished) break;
+      fontPaths = nextPending();
+      if (fontPaths.length === 0) break;
+    }
     if (finished) {
       fontMode = "full";
+      latinOutlinesFull = false;
+      svgOutlineGroups = null;
+      coreFlippedToLazy = false;
+      lazyFacesRecorded = false;
     } else {
       upgradePending = null;
     }
     const finishedAt =
       typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     console.log(
-      `[kitesurf-fonts] upgraded ${swappedCount}/${fontPaths.length} faces to full in ${(finishedAt - startedAt).toFixed(1)}ms`,
+      `[kitesurf-fonts] upgraded ${swappedCount}/${totalPaths} faces to full in ${(finishedAt - startedAt).toFixed(1)}ms`,
     );
     if (swappedCount > 0) {
       try {
@@ -419,17 +615,24 @@ function registerCjkIfNeeded(): Promise<void> {
     try {
       const startedAt =
         typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
-      const bytes = await fetchCjkFace(CJK_FONT_PATH, CJK_SHAPING_PATH);
-      await uaFacesRegistered();
-      // Core declines while the UA faces, and with them the context, are still deferred.
-      if (!register_cjk_font(bytes) && fontsDeferredUnregistered()) {
-        cjkPending = null;
-        return;
-      }
+      const registered = await loadShapingFace(
+        CJK_FONT_PATH,
+        CJK_SHAPING_PATH,
+        (bytes) => {
+          // Core declines while the UA faces, and with them the context, are still deferred.
+          if (!register_cjk_font(bytes) && fontsDeferredUnregistered()) {
+            cjkPending = null;
+            return -1;
+          }
+          return bytes.byteLength;
+        },
+        forceFullFor({ face: "cjk" }),
+      );
+      if (registered < 0) return;
       const finishedAt =
         typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       console.log(
-        `[kitesurf-fonts] registered CJK font (${bytes.byteLength} bytes) in ${(finishedAt - startedAt).toFixed(1)}ms`,
+        `[kitesurf-fonts] registered CJK font (${registered} bytes) in ${(finishedAt - startedAt).toFixed(1)}ms`,
       );
     } catch (e) {
       console.warn("[kitesurf-fonts] CJK registration failed:", String(e));
@@ -447,15 +650,20 @@ function registerCjkRegionIfNeeded(font: CjkRegionFont): Promise<void> {
   if (existing) return existing;
   const registrationPromise = (async () => {
     try {
-      const bytes = await fetchCjkFace(font.path, font.shapingPath);
-      await uaFacesRegistered();
-      if (!register_cjk_region_font(bytes, font.region) && fontsDeferredUnregistered()) {
-        cjkRegionPending.delete(font.region);
-        return;
-      }
-      console.log(
-        `[kitesurf-fonts] registered CJK ${font.region} font (${bytes.byteLength} bytes)`,
+      const registered = await loadShapingFace(
+        font.path,
+        font.shapingPath,
+        (bytes) => {
+          if (!register_cjk_region_font(bytes, font.region) && fontsDeferredUnregistered()) {
+            cjkRegionPending.delete(font.region);
+            return -1;
+          }
+          return bytes.byteLength;
+        },
+        forceFullFor({ region: font.region }),
       );
+      if (registered < 0) return;
+      console.log(`[kitesurf-fonts] registered CJK ${font.region} font (${registered} bytes)`);
     } catch (e) {
       console.warn(`[kitesurf-fonts] CJK ${font.region} registration failed:`, String(e));
       cjkRegionPending.delete(font.region);
@@ -497,10 +705,12 @@ export function scriptPendingPromises(): Promise<void>[] {
 
 interface ScriptTextProbe {
   nonLatinTextWrites?(): number;
+  svgNonLatinTextWrites?(): number;
   textUsesCodepoints?(ranges: Uint32Array): boolean;
 }
 
 let nonLatinWritesSeen = 0;
+let navigateSvgNonLatinWrites = 0;
 
 // Set from the navigation's scan: the source names text by reference the scan cannot decode.
 let probeParsedText = false;
@@ -533,15 +743,27 @@ const SCRIPT_FACE_RANGES = SCRIPT_FONTS.map((scriptFont) => ({
 // Parsed text normally counts as seen, since the source scan already chose its faces. Text
 // written as named references is the exception: the next paint probes it.
 export function noteNavigateText(dom: ScriptTextProbe): void {
-  nonLatinWritesSeen = probeParsedText ? -1 : (dom.nonLatinTextWrites?.() ?? 0);
+  const writes = dom.nonLatinTextWrites?.() ?? 0;
+  navigateSvgNonLatinWrites = dom.svgNonLatinTextWrites?.() ?? 0;
+  nonLatinWritesSeen = probeParsedText ? -1 : writes;
 }
 
 export function demandFacesForScriptText(dom: ScriptTextProbe): void {
   if (!dom.nonLatinTextWrites || !dom.textUsesCodepoints) return;
   const writes = dom.nonLatinTextWrites();
-  if (writes === nonLatinWritesSeen) return;
+  const svgWrites = dom.svgNonLatinTextWrites?.() ?? 0;
+  const needsSvgUpgrade =
+    latinOutlinesFull && !latinTextUpgradeTried && svgWrites !== navigateSvgNonLatinWrites;
+  if (writes === nonLatinWritesSeen && !needsSvgUpgrade) return;
   nonLatinWritesSeen = writes;
   const tasks: Promise<void>[] = [];
+  // A page with static Latin `<svg><text>` stayed in Lazy mode for non-Latin faces; promote to
+  // Full once if scripts write non-Latin text inside an `<svg>` subtree so usvg gets outlines.
+  if (needsSvgUpgrade) {
+    latinTextUpgradeTried = true;
+    const upgrade = upgradeToFullFonts();
+    if (upgrade) tasks.push(upgrade);
+  }
   if (!cjkPending && dom.textUsesCodepoints(CJK_RANGES)) {
     tasks.push(registerCjkIfNeeded());
   }
@@ -637,8 +859,10 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
         typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       try {
         // Only the sans pair is required; any other face settles empty and its generics use sans.
+        const fetchCore = (path: string): Promise<Uint8Array> =>
+          latinOutlinesFull ? fetchBytes(path) : fetchFaceBytes(path);
         const optional = (path: string): Promise<Uint8Array> =>
-          fetchFaceBytes(path).catch((e) => {
+          fetchCore(path).catch((e) => {
             console.warn(`[kitesurf-fonts] ${path} fetch failed:`, String(e));
             return EMPTY_FACE;
           });
@@ -646,7 +870,7 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
           Promise.all(
             uaFacePaths(wantSerif).map((path, i) => {
               if (!path) return EMPTY_FACE;
-              return i < REQUIRED_UA_FACES ? fetchFaceBytes(path) : optional(path);
+              return i < REQUIRED_UA_FACES ? fetchCore(path) : optional(path);
             }),
           ),
           wantMono ? optional(MONO_FONT_PATH) : EMPTY_FACE,
@@ -887,7 +1111,7 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
   }
   if (wants.cjk) {
     kick(
-      fetchCjkFace(CJK_FONT_PATH, CJK_SHAPING_PATH),
+      fetchFaceBytes(CJK_FONT_PATH, CJK_SHAPING_PATH),
       (bytes) => (deferStash.cjk = bytes),
       "extra",
       "cjk",
@@ -895,7 +1119,7 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
   }
   for (const font of wants.cjkRegions) {
     kick(
-      fetchCjkFace(font.path, font.shapingPath),
+      fetchFaceBytes(font.path, font.shapingPath),
       (bytes) => deferStash.cjkRegions.set(font.region, bytes),
       "extra",
       `cjk:${font.region}`,

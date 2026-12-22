@@ -169,22 +169,36 @@ fn geometry_without_max_coord(geometry: Vec<(NodeId, String)>) -> Vec<(NodeId, V
         .collect()
 }
 
-fn is_evicted(dom: &DomHandle, id: &str) -> bool {
+pub(super) fn is_evicted(dom: &DomHandle, id: &str) -> bool {
     let doc = dom.doc.borrow();
     let base = doc.as_ref();
     let id = base.get_element_by_id(id).expect("element exists");
     inline_layout(base, id).is_some_and(|inline| inline.is_evicted())
 }
 
-/// The inline roots of a document without eviction that have a break summary.
+/// The inline roots of a document without eviction that have a break summary
+/// eligible for eviction.
 fn summarized_roots(dom: &DomHandle) -> HashSet<NodeId> {
     let doc = dom.doc.borrow();
     let base = doc.as_ref();
     inline_roots(base)
         .into_iter()
         .filter(|&id| {
-            inline_layout(base, id)
-                .is_some_and(|inline| inline.layout(base.tree()).break_summary().is_some())
+            inline_layout(base, id).is_some_and(|inline| {
+                let layout = inline.layout(base.tree());
+                // Parley holds only in-flow boxes and margin spacers.
+                let has_inflow = layout
+                    .inline_boxes()
+                    .any(|ibox| !TextLayout::is_margin_spacer(ibox.id));
+                let start_aligned = matches!(
+                    layout.alignment(),
+                    None | Some(parley::Alignment::Start | parley::Alignment::Left)
+                );
+                layout
+                    .break_summary_with_boxes(TextLayout::is_margin_spacer, true, &[])
+                    .is_some()
+                    && (!has_inflow || start_aligned)
+            })
         })
         .collect()
 }
@@ -211,6 +225,32 @@ fn evict_after_grace(dom: &DomHandle) {
     }
 }
 
+/// In `sideways-lr` with `direction: ltr`, the inline axis runs bottom to top,
+/// so the span's start margin is `margin-bottom`. Rebuilding the evicted root
+/// must keep that 40px spacer rather than resolving the start margin to top.
+#[test]
+fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
+    let html = r#"<!DOCTYPE html><html><body style="margin:0">
+        <div style="height:5000px"></div>
+        <p id="p" style="margin:0;writing-mode:sideways-lr;direction:ltr;height:200px">
+          <span style="margin-bottom:40px">hello</span>
+        </p>
+    </body></html>"#;
+    let keep = setup_with(html, None);
+    let evict = setup_with(html, Some(2.0));
+    assert!(is_evicted(&evict, "p"), "the far paragraph starts evicted");
+    let keep_geometry = geometry(keep.doc.borrow().as_ref());
+    assert!(
+        keep_geometry[0].1.contains("width: 40.0"),
+        "precondition: the live layout has the 40px start spacer"
+    );
+    assert_eq!(
+        keep_geometry,
+        geometry(evict.doc.borrow().as_ref()),
+        "the rebuilt root differs from a live layout"
+    );
+}
+
 #[test]
 fn rebuilt_layouts_reproduce_their_lines_and_glyphs() {
     let dom = setup(None, 24);
@@ -234,7 +274,7 @@ fn rebuilt_layouts_reproduce_their_lines_and_glyphs() {
         assert_eq!(
             base.evict_inline_layout(id),
             id != floated && summarized.contains(&id),
-            "only roots with a summary that floats did not shape evict ({id:?})"
+            "only summarized roots that floats did not shape evict ({id:?})"
         );
     }
     assert!(
@@ -283,7 +323,11 @@ fn offscreen_layouts_are_evicted_without_changing_paint_or_geometry() {
     );
     assert!(
         !is_evicted(&evict, "p1"),
-        "a root with an inline box has no summary, so stays shaped"
+        "a justified root with an in-flow inline box cannot place it from a summary, so stays shaped"
+    );
+    assert!(
+        !is_evicted(&evict, "p5"),
+        "a root with tabs has no summary, so stays shaped"
     );
     // Just painted, the bottom gets one scan of grace, then goes.
     evict.render_scene(0, 0, 0, 0, false, true);
@@ -351,6 +395,37 @@ fn width_changes_lay_out_evicted_roots_without_reshaping() {
         geometry(keep.doc.borrow().as_ref()),
         geometry(evict.doc.borrow().as_ref()),
         "rebuilt roots have the lines of the last width"
+    );
+}
+
+/// Quirks mode drops the root strut and defers collapsed whitespace, neither of which the break
+/// summary keeps, so a quirks root has no summary and must keep laying out from its shaped text.
+#[test]
+fn quirks_width_changes_match_a_document_that_never_evicts() {
+    let html = page(120)
+        .replace("<!DOCTYPE html>", "")
+        .replace("width: 600px;", "");
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        !is_evicted(&evict, "p62"),
+        "a quirks paragraph has no break summary, so it stays shaped"
+    );
+
+    for width in [530, 140, 700] {
+        evict.set_viewport(width, 600);
+        evict.resolve_layout();
+        keep.set_viewport(width, 600);
+        keep.resolve_layout();
+        assert_eq!(
+            boxes(keep.doc.borrow().as_ref()),
+            boxes(evict.doc.borrow().as_ref()),
+            "quirks boxes differ at {width}px"
+        );
+    }
+    assert_eq!(
+        geometry(keep.doc.borrow().as_ref()),
+        geometry(evict.doc.borrow().as_ref()),
+        "quirks roots keep the lines of the last width"
     );
 }
 
@@ -1078,5 +1153,214 @@ fn roots_in_the_keep_extent_stay_shaped_until_it_is_cleared() {
     assert!(
         evicted_root_count(&dom) > 0,
         "clearing the extent evicts far roots"
+    );
+}
+
+fn assert_boxes_match_at_widths(
+    keep: &DomHandle,
+    evict: &DomHandle,
+    widths: &[u32],
+    stay_evicted: Option<&str>,
+) {
+    for &width in widths {
+        for dom in [keep, evict] {
+            dom.set_viewport(width, 600);
+            dom.resolve_layout();
+        }
+        if let Some(id) = stay_evicted {
+            assert!(
+                is_evicted(evict, id),
+                "{id} should stay evicted at {width}px"
+            );
+        }
+        assert_eq!(
+            boxes(keep.doc.borrow().as_ref()),
+            boxes(evict.doc.borrow().as_ref()),
+            "boxes differ at {width}px"
+        );
+    }
+}
+
+/// Start-aligned horizontal LTR roots containing in-flow inline boxes evict
+/// with a break summary and relayout across widths without reshaping, while
+/// percentage-sized inline boxes fall back to rebuilding when their size moves.
+#[test]
+fn inflow_inline_boxes_summarize_and_resize_without_reshaping() {
+    let words = "token alpha beta gamma delta epsilon zeta ";
+    let fixed: String = (0..40)
+        .map(|i| {
+            format!(
+                "<p id=ib{i} class=ibp>{words}<span class=chip>t{i}</span> \
+                 {words}<span class=toggle></span> end {i}</p>"
+            )
+        })
+        .collect();
+    let html = page(120)
+        .replace("width: 600px;", "")
+        .replace(
+            "</style>",
+            ".ibp { text-align: left; text-indent: 12px; }\n\
+             .chip { display: inline-block; width: 24px; height: 22px; vertical-align: baseline; }\n\
+             .toggle { display: inline-block; width: 18px; height: 0px; vertical-align: baseline; }\n\
+             .pct { display: inline-block; width: 20%; height: 18px; vertical-align: middle; }\n\
+             </style>",
+        )
+        .replace(
+            "</body>",
+            &format!("{fixed}<p id=ibpct class=ibp>before <span class=pct></span> after</p></body>"),
+        );
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        is_evicted(&evict, "ib39"),
+        "precondition: fixed in-flow inline-box root evicts with summary"
+    );
+    assert!(
+        is_evicted(&evict, "ibpct"),
+        "precondition: percentage in-flow inline-box root evicts initially"
+    );
+
+    let rebuilds_before = blitz_dom::node::inline_layout_rebuild_count();
+    assert_boxes_match_at_widths(&keep, &evict, &[530, 140, 700], Some("ib39"));
+    // Only the single percentage-sized inline-box root should ever rebuild on resize.
+    let rebuilds = blitz_dom::node::inline_layout_rebuild_count() - rebuilds_before;
+    assert!(
+        rebuilds <= 3,
+        "fixed in-flow inline-box roots should not reshape on resize (rebuilds={rebuilds})"
+    );
+    let height = page_height(&keep);
+    for scroll_y in [0, height / 2, height - 600] {
+        assert_eq!(
+            keep.render_scene(0, scroll_y, 0, 0, false, true),
+            evict.render_scene(0, scroll_y, 0, 0, false, true),
+            "scene differs at scroll {scroll_y}"
+        );
+    }
+}
+
+#[test]
+fn fixed_inline_margin_spacers_summarize_and_invalidate_on_style_change() {
+    let body: String = (0..120)
+        .map(|i| {
+            format!(
+                "<p id=m{i} style=\"position:relative\">lead \
+                 <span id=ms{i} style=\"margin-left:14px;margin-right:10px\">term {i}</span> \
+                 <span style=\"position:absolute;top:0;right:0\">tag</span> \
+                 trailing words that wrap across lines in a narrow viewport</p>"
+            )
+        })
+        .collect();
+    let html =
+        format!("<!DOCTYPE html><html><body style=\"margin:0;width:400px\">{body}</body></html>");
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        is_evicted(&evict, "m119"),
+        "far margin-spacer root with abspos should evict"
+    );
+
+    assert_boxes_match_at_widths(&keep, &evict, &[300, 500, 400], Some("m119"));
+
+    // Mutating an inline span's horizontal margin must invalidate the evicted summary.
+    for dom in [&keep, &evict] {
+        let span = dom.query_selector("#ms119").unwrap() as u32;
+        assert!(dom.set_attribute(span, "style", "margin-left:140px;margin-right:10px"));
+        dom.resolve_layout();
+    }
+    assert_eq!(
+        boxes(keep.doc.borrow().as_ref()),
+        boxes(evict.doc.borrow().as_ref()),
+        "mutated inline margin must match live layout"
+    );
+}
+
+#[test]
+fn percentage_inline_margin_spacers_stay_unsummarized_and_match_live_layout() {
+    let body: String = (0..120)
+        .map(|i| {
+            format!(
+                "<p id=pm{i} style=\"position:relative\">lead \
+                 <span style=\"margin-left:20%\">pct {i}</span> \
+                 <span style=\"position:absolute;top:0;right:0\">tag</span> \
+                 trailing words that wrap across lines</p>\
+                 <p id=pm_plain{i}>lead <span style=\"margin-left:40%\">pct {i}</span> \
+                 trailing words that wrap across lines</p>"
+            )
+        })
+        .collect();
+    let html = format!("<!DOCTYPE html><html><body style=\"margin:0\">{body}</body></html>");
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        !is_evicted(&evict, "pm119"),
+        "percentage inline margin + abspos cannot summarize so it stays resident"
+    );
+    assert!(
+        is_evicted(&evict, "pm_plain119"),
+        "percentage-margin-only far root still evicts without a summary"
+    );
+
+    assert_boxes_match_at_widths(&keep, &evict, &[300, 600], None);
+}
+
+/// Evicted flex-item roots with fixed-px inline margins and fixed-size in-flow
+/// inline boxes reuse cached `content_widths` during horizontal `ComputeSize`
+/// and replay their break summaries across viewport resizes without reshaping.
+#[test]
+fn inflow_inline_boxes_in_flex_stay_evicted_on_resize() {
+    let items: String = (0..40)
+        .map(|i| {
+            format!(
+                "<div style=\"display:flex\"><p id=fc{i} style=\"flex:1;height:60px;margin:0\">lead \
+                 <span style=\"margin:0 8px\">m{i}</span> \
+                 <span style=\"display:inline-block;width:24px;height:18px\">b</span> \
+                 tail {i} words that wrap when narrow</p></div>"
+            )
+        })
+        .collect();
+    let html = page(120).replace("width: 600px;", "").replace(
+        "</body>",
+        &format!(
+            "{items}<div style=\"display:flex\"><p style=\"flex:1;height:60px;margin:0\">\
+             <span id=fcpct style=\"display:inline-block;width:50%;height:14px\"></span> \
+             pct</p></div></body>"
+        ),
+    );
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        is_evicted(&evict, "fc39"),
+        "precondition: flex in-flow inline-box root starts evicted"
+    );
+
+    let rebuilds_before = blitz_dom::node::inline_layout_rebuild_count();
+    assert_boxes_match_at_widths(&keep, &evict, &[530, 320, 700], Some("fc39"));
+    let rebuilds = blitz_dom::node::inline_layout_rebuild_count() - rebuilds_before;
+    assert!(
+        rebuilds <= 3,
+        "fixed flex in-flow roots should reuse cached content_widths (rebuilds={rebuilds})"
+    );
+}
+
+#[test]
+fn percentage_inflow_inline_block_in_flex_matches_without_eviction() {
+    let words = "alpha beta gamma delta epsilon zeta eta theta";
+    let row = |i: usize| {
+        format!(
+            "<div style=\"display:flex\"><p id=ai{i} style=\"margin:0\">pre \
+             <span style=\"display:inline-block;width:24px;height:14px\"></span> \
+             <span style=\"display:inline-block;width:50%\">{words}</span> \
+             post {i} words that wrap around the line</p></div>"
+        )
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>body{{margin:0;font:16px/1.25 serif}}</style></head>\
+         <body><div style=\"height:2000px\"></div>{}{}</body></html>",
+        row(0),
+        row(1)
+    );
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(is_evicted(&evict, "ai1"), "precondition: ai1 is evicted");
+    assert_boxes_match_at_widths(&keep, &evict, &[600, 480, 720], None);
+    assert_eq!(
+        keep.render_scene(0, 1900, 0, 0, false, true),
+        evict.render_scene(0, 1900, 0, 0, false, true),
+        "scene differs after flex resize"
     );
 }

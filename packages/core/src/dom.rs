@@ -7,8 +7,10 @@
 
 pub(crate) mod inner_text;
 pub(crate) mod scan;
+pub(crate) mod source_scan;
 pub(crate) mod tree;
 pub(crate) mod xml;
+pub(crate) mod xml_document;
 pub(crate) mod mutate;
 pub(crate) mod shadow;
 pub(crate) mod input;

@@ -4,6 +4,7 @@
 
 //! Tests for the style stage; they use crate internals.
 
+mod animated_iframe;
 mod animation_clock;
 mod animation_fill_mode;
 mod calc_resolution;
@@ -11,6 +12,7 @@ mod child_list_restyle;
 mod cascade_panic_recovery;
 mod color_serialization;
 mod computed_style_no_layout;
+mod css_parse_edge_cases;
 mod disconnected_style;
 mod display_none_computed;
 mod flat_tree_style;
@@ -18,6 +20,7 @@ mod font_family_parse;
 mod focus_pseudoclass;
 mod has_invalidation;
 mod insertion_invalidation;
+mod lazy_css_parse;
 mod link_style_sharing;
 mod resolved_transform;
 mod single_value_used;

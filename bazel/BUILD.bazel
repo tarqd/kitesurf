@@ -4,12 +4,10 @@ load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 
 _HOSTS = ["linux_aarch64", "linux_x86_64", "macos_aarch64"]
 
+# Built from the vendor-patched wasm-bindgen-cli-support, which the patched macro and runtime need.
 copy_file(
     name = "wasm_bindgen",
-    src = select({
-        "//bazel/rust:" + host: "@wasm_bindgen_%s//:wasm-bindgen" % host
-        for host in _HOSTS
-    }),
+    src = "//scripts/wasm-bindgen:kitesurf-wasm-bindgen",
     out = "wasm-bindgen",
     is_executable = True,
     visibility = ["//visibility:public"],
@@ -42,6 +40,76 @@ filegroup(
         "//bazel/rust:macos_aarch64": [":wasm_opt_dylib"],
         "//conditions:default": [],
     }),
+    visibility = ["//visibility:public"],
+)
+
+copy_file(
+    name = "archive_tar",
+    out = "bin/bsdtar",
+    is_executable = True,
+    src = select({
+        "//bazel/rust:linux_x86_64": "@bsd_tar_toolchains_linux_amd64//:tar",
+        "//bazel/rust:linux_aarch64": "@bsd_tar_toolchains_linux_arm64//:tar",
+        "//bazel/rust:macos_aarch64": "@bsd_tar_toolchains_darwin_arm64//:tar",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "busybox",
+    actual = select({
+        "//bazel/rust:linux_x86_64": "@busybox_linux_x86_64//:usr/bin/busybox",
+        "//bazel/rust:linux_aarch64": "@busybox_linux_aarch64//:usr/bin/busybox",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+copy_to_directory(
+    name = "wpt_idl",
+    srcs = ["@wpt_corpus//:idl"],
+    include_external_repositories = ["*wpt_corpus"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+copy_to_directory(
+    name = "wpt_runtime",
+    srcs = [
+        ":archive_tar",
+        "@python_3_11//:files",
+        "@python_3_11//:python3",
+        "@wpt_corpus//:.revision",
+        "@wpt_corpus//:wpt.tar.gz",
+    ] + select({
+        "//bazel/rust:linux_x86_64": ["@nss_linux_x86_64//:usr/lib/x86_64-linux-gnu/libnss_wrapper.so"],
+        "//bazel/rust:linux_aarch64": ["@nss_linux_aarch64//:usr/lib/aarch64-linux-gnu/libnss_wrapper.so"],
+        "//bazel/rust:macos_aarch64": [],
+    }),
+    include_external_repositories = ["*wpt_corpus", "*python_3_11_*", "*nss_linux_*"],
+    include_srcs_patterns = [
+        "bin/bsdtar",
+        "bin/python3",
+        "lib/python3.11/**",
+        "lib/libpython*.dylib",
+        "usr/lib/*-linux-gnu/libnss_wrapper.so",
+        ".revision",
+        "wpt.tar.gz",
+    ],
+    replace_prefixes = {"usr/lib/*-linux-gnu/": ""},
+    visibility = ["//tests/wpt:__pkg__"],
+)
+
+copy_to_directory(
+    name = "fixture_git",
+    srcs = select({
+        "//bazel/rust:" + host: ["@dugite_%s//:fixture_tools" % host]
+        for host in _HOSTS
+    }) + select({
+        "//bazel/rust:linux_x86_64": ["@git_zlib_linux_x86_64//:usr/lib/x86_64-linux-gnu/libz.so.1.3.1"],
+        "//bazel/rust:linux_aarch64": ["@git_zlib_linux_aarch64//:usr/lib/aarch64-linux-gnu/libz.so.1.3.1"],
+        "//bazel/rust:macos_aarch64": [],
+    }),
+    include_external_repositories = ["*dugite_*", "*git_zlib_*"],
+    replace_prefixes = {"usr/lib/*-linux-gnu/libz.so.1.3.1": "lib/libz.so.1"},
     visibility = ["//visibility:public"],
 )
 

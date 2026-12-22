@@ -48,6 +48,7 @@ mod test_assets;
 mod test_support;
 mod text_encoding;
 mod tty;
+mod zlib_text;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
@@ -103,6 +104,23 @@ impl SeededVersions {
             }
         }
         seeded
+    }
+
+    fn dense_first(len: usize) -> Self {
+        let words = len.div_ceil(32);
+        let mut live = vec![u32::MAX; words];
+        let rem = len % 32;
+        if rem != 0 {
+            if let Some(last) = live.last_mut() {
+                *last = (1u32 << rem) - 1;
+            }
+        }
+        Self {
+            len,
+            live: live.into_boxed_slice(),
+            has_other: vec![0u32; words].into_boxed_slice(),
+            other: HandleMap::default(),
+        }
     }
 
     #[inline]
@@ -167,18 +185,23 @@ impl NodeHandleMap {
     fn seeded(doc: &BaseDocument) -> Self {
         let root = doc.root_node().id();
         assert_eq!(slot_of(root), 1, "the document root must be handle 0");
-        let slots = doc
-            .tree()
-            .iter()
-            .map(|(id, _)| slot_of(id))
-            .max()
-            .unwrap_or(0);
-        let seeded_versions = SeededVersions::new(
-            slots,
-            doc.tree()
+        let (slots, seeded_versions) = if let Some(count) = doc.tree().dense_initial_count() {
+            (count, SeededVersions::dense_first(count))
+        } else {
+            let slots = doc
+                .tree()
                 .iter()
-                .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
-        );
+                .map(|(id, _)| slot_of(id))
+                .max()
+                .unwrap_or(0);
+            let versions = SeededVersions::new(
+                slots,
+                doc.tree()
+                    .iter()
+                    .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
+            );
+            (slots, versions)
+        };
         Self {
             next_external: u32::try_from(slots).expect("external node handle space exhausted"),
             seeded_versions,
@@ -506,20 +529,155 @@ static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
     )
 });
 
-/// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
-/// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
-pub(crate) fn parse_html_document(
-    html: &str,
-    mut config: DocumentConfig,
-    scripting: bool,
-) -> HtmlDocument {
+fn configure_html_parser(config: &mut DocumentConfig, scripting: bool) {
     if scripting {
         config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
         config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
     } else {
         config.html_parser_provider = Some(Arc::new(HtmlProvider));
     }
+}
+
+/// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
+/// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub(crate) fn parse_html_document(
+    html: &str,
+    mut config: DocumentConfig,
+    scripting: bool,
+) -> HtmlDocument {
+    configure_html_parser(&mut config, scripting);
     HtmlDocument::from_html_with_scripting(html, config, scripting)
+}
+
+fn parse_html_parts_deferred(
+    parts: &[&str],
+    mut config: DocumentConfig,
+    scripting: bool,
+) -> HtmlDocument {
+    configure_html_parser(&mut config, scripting);
+    HtmlDocument::from_html_parts_with_scripting_deferred(parts, config, scripting)
+}
+
+const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
+const DEFAULT_VIEWPORT_HEIGHT: u32 = 720;
+
+const UTF8_STRIDE_BYTES: usize = 64;
+const UTF8_MAX_TAIL_BYTES: usize = 3;
+const UTF8_CONT_MASK: u8 = 0xC0;
+const UTF8_CONT_TAG: u8 = 0x80;
+
+/// Whether every byte of a 64-byte stride is ASCII; wasm32 uses four SIMD128 lanes.
+#[inline]
+fn stride_all_ascii(stride: &[u8; UTF8_STRIDE_BYTES]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use crate::dom::source_scan::load_v128;
+        use core::arch::wasm32::{i8x16_bitmask, v128_or};
+
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return true;
+        };
+        let any = v128_or(
+            v128_or(load_v128(b0), load_v128(b1)),
+            v128_or(load_v128(b2), load_v128(b3)),
+        );
+        i8x16_bitmask(any) == 0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        stride.iter().all(|&byte| byte < 0x80)
+    }
+}
+
+/// Bit `i` is set when byte `i` of the 64-byte stride is non-ASCII.
+#[inline]
+fn stride_high_mask(stride: &[u8; UTF8_STRIDE_BYTES]) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use crate::dom::source_scan::load_v128;
+        use core::arch::wasm32::i8x16_bitmask;
+
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return 0;
+        };
+        let lane_mask = |lane: &[u8; 16]| u64::from(i8x16_bitmask(load_v128(lane)));
+        lane_mask(b0) | (lane_mask(b1) << 16) | (lane_mask(b2) << 32) | (lane_mask(b3) << 48)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut mask = 0u64;
+        for (i, &byte) in stride.iter().enumerate() {
+            if byte >= 0x80 {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+}
+
+/// Validates `bytes` as UTF-8 using 64-byte wasm SIMD ASCII skips and `core::str::from_utf8` on
+/// coalesced non-ASCII spans, falling back to `String::from_utf8_lossy` on invalid UTF-8.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let len = bytes.len();
+    let mut rest = bytes;
+    let mut pos = 0usize;
+    while let Some((stride, next)) = rest.split_first_chunk::<UTF8_STRIDE_BYTES>() {
+        if stride_all_ascii(stride) {
+            rest = next;
+            pos += UTF8_STRIDE_BYTES;
+            continue;
+        }
+        let mask = stride_high_mask(stride);
+        let check_start = pos + mask.trailing_zeros() as usize;
+        let mut last = pos + (u64::BITS - mask.leading_zeros()) as usize;
+        let mut look = next;
+        let mut next_pos = pos + UTF8_STRIDE_BYTES;
+        while let Some((stride, after)) = look.split_first_chunk::<UTF8_STRIDE_BYTES>() {
+            if stride_all_ascii(stride) {
+                look = after;
+                next_pos += UTF8_STRIDE_BYTES;
+                break;
+            }
+            let mask = stride_high_mask(stride);
+            last = next_pos + (u64::BITS - mask.leading_zeros()) as usize;
+            look = after;
+            next_pos += UTF8_STRIDE_BYTES;
+        }
+        // A multi-byte char starting at the last high byte may continue past the stride.
+        let mut end = last;
+        let limit = end.saturating_add(UTF8_MAX_TAIL_BYTES).min(len);
+        while end < limit && (bytes[end] & UTF8_CONT_MASK) == UTF8_CONT_TAG {
+            end += 1;
+        }
+        if core::str::from_utf8(&bytes[check_start..end]).is_err() {
+            return String::from_utf8_lossy(bytes);
+        }
+        if end > next_pos {
+            look = look.get(end - next_pos..).unwrap_or_default();
+        }
+        rest = look;
+        pos = next_pos.max(end);
+    }
+    if core::str::from_utf8(rest).is_err() {
+        return String::from_utf8_lossy(bytes);
+    }
+    // SAFETY: Every byte in `bytes` is proven valid UTF-8: ASCII strides hold only bytes below
+    // 0x80, and each maximal run of non-ASCII strides is checked by `core::str::from_utf8` from
+    // its first high byte through its last (plus any continuation bytes past the stride); invalid
+    // input returns `String::from_utf8_lossy`. Bytes between checked spans are ASCII.
+    std::borrow::Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) })
 }
 
 static DARK_COLOR_SCHEME: AtomicBool = AtomicBool::new(false);
@@ -614,6 +772,13 @@ impl LayoutDirty {
     }
 }
 
+pub(crate) struct PinnedRectsCacheEntry {
+    pub(crate) key: (u32, u32, u32),
+    pub(crate) rects: Option<Vec<f64>>,
+}
+
+type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
+
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
 /// Dropping the handle releases that state; Boa fast-path references hold only weak links.
 #[wasm_bindgen]
@@ -640,9 +805,19 @@ pub struct DomHandle {
     /// Animation clock of the last resolve. An animating page skips a resolve when the clock has
     /// not advanced.
     last_resolve_now: Cell<f64>,
-    /// Bumped by every resolve that succeeded (a panicked one leaves it), so a size
-    /// poll can tell "nothing relaid out since I looked" without re-reading geometry.
+    /// Bumped by every resolve that can change geometry or overflow, so caches and size
+    /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
+    pinned_candidates_epoch: Cell<u32>,
+    /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
+    /// scroll ticks do not re-walk the DOM tree while layout is unchanged.
+    root_scroll_excess: Cell<Option<(u32, u64, f32, f32)>>,
+    /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
+    pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
+    /// Pinned candidates per `pinned_candidates_epoch`: `None` when a node has a fixed
+    /// background, so a scroll cannot be shifted at all.
+    pinned_candidates_cache: RefCell<Option<PinnedCandidatesCacheEntry>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
     /// Kitesurf.getMemoryStats.
@@ -669,6 +844,10 @@ pub struct DomHandle {
     layout_mode: Cell<LayoutMode>,
     /// `position: sticky` nodes found by the last layout.
     sticky_nodes: RefCell<Vec<NodeId>>,
+    /// True once `sticky_nodes` has been collected after layout; only CONSTRUCT damage rescans.
+    sticky_collected: Cell<bool>,
+    /// True when `set_page_scroll` deferred sticky pin updates while layout was dirty.
+    sticky_scroll_dirty: Cell<bool>,
     /// Sticky nodes from the previous layout, so a node that stops being sticky has its pin
     /// offset cleared.
     pinned_nodes: RefCell<Vec<NodeId>>,
@@ -681,6 +860,10 @@ pub struct DomHandle {
     template_contents: RefCell<crate::dom::tree::TemplateContents>,
     /// Queues the document's resource fetches for the host and receives their results.
     net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+    /// Set by `ShellProvider::request_redraw` whenever blitz queues a message or redraw.
+    pending_redraw: Arc<AtomicBool>,
+    /// Set when a Stylo cascade panics so `prepare_for_paint` sweeps unstyled nodes once.
+    cascade_panicked: Cell<bool>,
     /// Backing surfaces for the page's `<canvas>` 2D contexts.
     canvas2d: RefCell<paint::canvas2d::CanvasRegistry>,
     // Resources referenced by recorded scenes, kept so the renderer can fetch the ones it lacks
@@ -701,6 +884,16 @@ pub struct DomHandle {
     staged_scene: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
+}
+
+// Pairs with blitz-dom's net/iframe ResourceLoad and NavigateIframe sends, which call
+// `request_redraw` after enqueuing; PendingFontFaces is drained on the next handle_messages.
+struct RedrawTrackingShellProvider(Arc<AtomicBool>);
+
+impl blitz_traits::shell::ShellProvider for RedrawTrackingShellProvider {
+    fn request_redraw(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 // wasm-bindgen requires this marker for exported receivers. The handle is
@@ -745,11 +938,25 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        use blitz_traits::shell::Viewport;
-        let _ks_span =
-            tracing::info_span!("wasm.parse_document", html_bytes = html.len()).entered();
+        Self::build_parts(&[html], base_url, scripting, viewport_w, viewport_h)
+    }
 
+    fn document_config(
+        base_url: &str,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> (
+        DocumentConfig,
+        String,
+        Arc<crate::resources::net::KitesurfNetProvider>,
+        Arc<AtomicBool>,
+    ) {
+        crate::style::cssom::init_style_prefs();
+        use blitz_traits::shell::Viewport;
         let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let shell_provider: Arc<dyn blitz_traits::shell::ShellProvider> =
+            Arc::new(RedrawTrackingShellProvider(pending_redraw.clone()));
 
         let resolved_base = match url::Url::parse(base_url) {
             Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
@@ -759,6 +966,7 @@ impl DomHandle {
         let config = DocumentConfig {
             base_url: Some(resolved_base.clone()),
             net_provider: Some(net_provider.clone()),
+            shell_provider: Some(shell_provider),
             viewport: Some(Viewport::new(
                 viewport_w.max(1),
                 viewport_h.max(1),
@@ -769,7 +977,57 @@ impl DomHandle {
             dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
             ..Default::default()
         };
-        let mut doc = parse_html_document(html, config, scripting);
+        (config, resolved_base, net_provider, pending_redraw)
+    }
+
+    /// A handle for the document `parse` builds from the handle's configuration, out of a
+    /// source of `source_len` bytes.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub(crate) fn build_with(
+        source_len: usize,
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
+    ) -> DomHandle {
+        let _ks_span =
+            tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
+        let (config, resolved_base, net_provider, pending_redraw) =
+            Self::document_config(base_url, viewport_w, viewport_h);
+        let doc = parse(config);
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn parse_parts(
+        parts: &[&str],
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> (
+        HtmlDocument,
+        String,
+        Arc<crate::resources::net::KitesurfNetProvider>,
+        Arc<AtomicBool>,
+    ) {
+        let html_bytes: usize = parts.iter().map(|s| s.len()).sum();
+        let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
+        let (config, resolved_base, net_provider, pending_redraw) =
+            Self::document_config(base_url, viewport_w, viewport_h);
+        let doc = parse_html_parts_deferred(parts, config, scripting);
+        (doc, resolved_base, net_provider, pending_redraw)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn finish_build_doc(
+        mut doc: HtmlDocument,
+        resolved_base: String,
+        net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        scripting: bool,
+    ) -> DomHandle {
         doc.shrink_node_storage();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_user_agent_stylesheet(sheet);
@@ -789,6 +1047,10 @@ impl DomHandle {
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            pinned_candidates_epoch: Cell::new(0),
+            root_scroll_excess: Cell::new(None),
+            pinned_rects_cache: RefCell::new(None),
+            pinned_candidates_cache: RefCell::new(None),
             resolve_counts: Cell::new([0, 0]),
             #[cfg(test)]
             style_passes: std::cell::Cell::new(0),
@@ -799,12 +1061,16 @@ impl DomHandle {
             animation_events_requested: Cell::new(false),
             waapi: RefCell::new(style::waapi::Waapi::default()),
             sticky_nodes: RefCell::new(Vec::new()),
+            sticky_collected: Cell::new(false),
+            sticky_scroll_dirty: Cell::new(false),
             pinned_nodes: RefCell::new(Vec::new()),
             page_scroll: Cell::new(Default::default()),
             sticky_insets: RefCell::new(HashMap::new()),
             template_contents: RefCell::new(HashMap::new()),
             layout_mode: Cell::new(LayoutMode::Full),
             net_provider,
+            pending_redraw,
+            cascade_panicked: Cell::new(false),
             canvas2d: RefCell::new(paint::canvas2d::CanvasRegistry::default()),
             rbi_glyph_cache: RefCell::new(HashMap::new()),
             rbi_glyph_seen: RefCell::new(Default::default()),
@@ -817,26 +1083,28 @@ impl DomHandle {
         }
     }
 
-    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
-    /// flattening a document-sized JS string that lives until the next major GC.
-    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
-        Self::spliced(head, insert, tail, base_url, false, 1280, 720)
-    }
-
-    fn spliced(
-        head: &str,
-        insert: &str,
-        tail: &str,
+    fn build_parts(
+        parts: &[&str],
         base_url: &str,
         scripting: bool,
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        let mut html = String::with_capacity(head.len() + insert.len() + tail.len());
-        html.push_str(head);
-        html.push_str(insert);
-        html.push_str(tail);
-        Self::build(&html, base_url, scripting, viewport_w, viewport_h)
+        let (doc, resolved_base, net_provider, pending_redraw) =
+            Self::parse_parts(parts, base_url, scripting, viewport_w, viewport_h);
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
+    }
+
+    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
+    /// flattening a document-sized JS string that lives until the next major GC.
+    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
+        Self::build_parts(
+            &[head, insert, tail],
+            base_url,
+            false,
+            DEFAULT_VIEWPORT_WIDTH,
+            DEFAULT_VIEWPORT_HEIGHT,
+        )
     }
 
     /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
@@ -845,7 +1113,7 @@ impl DomHandle {
     /// match the real viewport during HTML parse instead of the 1280x720 fallback.
     #[wasm_bindgen(js_name = "newUtf8")]
     pub fn new_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -866,7 +1134,7 @@ impl DomHandle {
     /// Like `newUtf8`, for a document whose scripts run (see [`DomHandle::scripted`]).
     #[wasm_bindgen(js_name = "scriptedUtf8")]
     pub fn scripted_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -884,8 +1152,9 @@ impl DomHandle {
         )
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn from_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -893,14 +1162,25 @@ impl DomHandle {
         viewport_width: Option<u32>,
         viewport_height: Option<u32>,
     ) -> DomHandle {
-        let vw = viewport_width.filter(|&w| w > 0).unwrap_or(1280);
-        let vh = viewport_height.filter(|&h| h > 0).unwrap_or(720);
-        let source = String::from_utf8_lossy(source);
-        if insert.is_empty() || insert_at > source.len() || !source.is_char_boundary(insert_at) {
-            return Self::build(&source, base_url, scripting, vw, vh);
-        }
-        let (head, tail) = source.split_at(insert_at);
-        Self::spliced(head, insert, tail, base_url, scripting, vw, vh)
+        let vw = viewport_width
+            .filter(|&w| w > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_WIDTH);
+        let vh = viewport_height
+            .filter(|&h| h > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+        let (doc, resolved_base, net_provider, pending_redraw) = {
+            let text = simd_from_utf8_lossy(&source);
+            if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
+                Self::parse_parts(&[&text], base_url, scripting, vw, vh)
+            } else {
+                let (head, tail) = text.split_at(insert_at);
+                Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh)
+            }
+        };
+        // Release the owned UTF-8 input buffer before handle seeding so peak linear memory does
+        // not hold the raw HTML alongside the finished handle map.
+        drop(source);
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     #[wasm_bindgen(js_name = "nodeCount")]
@@ -973,33 +1253,30 @@ impl DomHandle {
         use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
-        {
-            let mut doc = match self.doc.try_borrow_mut() {
-                Ok(d) => d,
-                Err(_) => return 0,
-            };
-            let current = doc.as_ref().viewport();
-            if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-                doc.as_mut().set_viewport(Viewport::new(
-                    width,
-                    height,
-                    1.0,
-                    emulated_color_scheme(),
-                ));
-            }
-        }
-        self.layout_dirty.set(true);
-
-        let prev = self.layout_mode.get();
-        if prev != LayoutMode::Full {
-            self.layout_mode.set(LayoutMode::Full);
-        }
-
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return 0;
         };
-        clear_unstyled_cascade(&mut doc)
+        let mut changed = false;
+        let current = doc.as_ref().viewport();
+        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
+            doc.as_mut()
+                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+            changed = true;
+        }
+        if self.layout_mode.get() != LayoutMode::Full {
+            self.layout_mode.set(LayoutMode::Full);
+            changed = true;
+        }
+        let cleared = if self.cascade_panicked.replace(false) {
+            clear_unstyled_cascade(&mut doc)
+        } else {
+            0
+        };
+        drop(doc);
+        if changed || cleared > 0 {
+            self.layout_dirty.set(true);
+        }
+        cleared
     }
 
     fn flush_slot_assignments(&self) {
@@ -1009,20 +1286,38 @@ impl DomHandle {
     }
 
     fn resolve_until_images_settle(&self) {
-        let count_pending = || match self.doc.try_borrow() {
-            Ok(d) => d.as_ref().pending_images_count(),
-            Err(_) => 0,
-        };
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
-        let mut prev_pending = count_pending();
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
             self.ensure_layout();
-            let pending = count_pending();
-            if pending == 0 || pending == prev_pending {
+            let sync_image_urls = self.net_provider.take_sync_image_urls();
+            let mut layout_image_applied = false;
+            if let Ok(mut d) = self.doc.try_borrow_mut() {
+                // Replaced images (ImageType::Image) change a box's intrinsic size; background and
+                // mask layers do not. Check waiters before draining, which consumes them.
+                layout_image_applied = sync_image_urls
+                    .iter()
+                    .any(|url| !d.as_ref().pending_image_nodes(url).is_empty());
+                // Drain synchronous data: URI responses queued during resolve or before a clean
+                // ensure_layout that returned without draining them.
+                self.drain_document_messages(d.as_mut());
+            }
+            if !layout_image_applied && !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
             }
-            prev_pending = pending;
             self.layout_dirty.set(true);
+        }
+    }
+
+    /// Clear the redraw flag and drain blitz's document message queue as one atomic step.
+    pub(crate) fn drain_document_messages(&self, doc: &mut blitz_dom::BaseDocument) {
+        self.pending_redraw.store(false, Ordering::Relaxed);
+        doc.handle_messages();
+    }
+
+    /// Ensure layout for geometry/paint reads without ticking animation-only work when clean.
+    pub(crate) fn ensure_layout_for_read(&self) {
+        if self.layout_dirty.get() {
+            self.ensure_layout();
         }
     }
 
@@ -1036,6 +1331,7 @@ impl DomHandle {
         self.flush_resolve(true);
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn flush_resolve(&self, requested_style_only: bool) {
         if self.layout_mode.get() == LayoutMode::Off {
             return;
@@ -1071,11 +1367,14 @@ impl DomHandle {
                 let mut waapi = self.waapi.borrow_mut();
                 !waapi.is_empty() && waapi.sample(doc.as_mut(), now * 1000.0)
             };
+            // blitz's resolve_style and resolve both call handle_messages() at entry.
+            self.pending_redraw.store(false, Ordering::Relaxed);
             let laid_out = !style_only || !doc.as_mut().resolve_style(now);
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
+                self.pending_redraw.store(false, Ordering::Relaxed);
                 doc.as_mut().resolve(now);
             }
             // Inside the same borrow: stylo retires a finished
@@ -1095,6 +1394,30 @@ impl DomHandle {
                 &mut events,
                 |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
             );
+            struct ResolveOutcome {
+                animating: bool,
+                laid_out: bool,
+                damage: ::style::selector_parser::RestyleDamage,
+                layout_changed: bool,
+                had_construct_damage: bool,
+                bg_attachment_changed: bool,
+            }
+            let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
+            {
+                let doc_ref = doc.as_ref();
+                let damage = doc_ref.last_resolve_damage();
+                let layout_changed = doc_ref.last_resolve_layout_changed();
+                let construct = doc_ref.last_resolve_had_construct_damage();
+                let bg_att = doc.as_mut().take_background_attachment_changed();
+                (damage, layout_changed, construct, bg_att)
+            } else {
+                (
+                    ::style::selector_parser::RestyleDamage::empty(),
+                    false,
+                    false,
+                    false,
+                )
+            };
             let mut animation_states = self.animation_states.borrow_mut();
             if self.animation_events_requested.get() {
                 let mut animation_events = self.animation_events.borrow_mut();
@@ -1103,6 +1426,7 @@ impl DomHandle {
                     now,
                     &mut animation_states,
                     true,
+                    had_construct_damage || !laid_out,
                     &mut animation_events,
                     |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
                 );
@@ -1113,32 +1437,69 @@ impl DomHandle {
                     now,
                     &mut animation_states,
                     false,
+                    false,
                     &mut discard,
                     |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
                 );
             }
-            (animating, laid_out)
+            ResolveOutcome {
+                animating,
+                laid_out,
+                damage,
+                layout_changed,
+                had_construct_damage,
+                bg_attachment_changed,
+            }
         }));
         drop(doc);
         match result {
             // A style-only flush keeps layout dirty for the next geometry read or paint.
-            Ok((animating, false)) => {
+            Ok(outcome) if !outcome.laid_out => {
                 #[cfg(test)]
                 self.style_passes.set(self.style_passes.get() + 1);
                 self.layout_dirty.style.set(false);
-                self.animating.set(animating);
+                self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
             }
-            // A full resolve clears both flags and advances the epoch geometry polls compare.
-            Ok((animating, true)) => {
+            // A full resolve clears both flags and advances the epoch only when geometry,
+            // overflow, or box construction could have changed.
+            Ok(outcome) => {
                 self.layout_dirty.set(false);
-                self.animating.set(animating);
+                self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
-                self.layout_epoch
-                    .set(self.layout_epoch.get().wrapping_add(1));
-                self.apply_sticky(true);
+                let repaint_bits = ::style::selector_parser::RestyleDamage::REPAINT.bits();
+                let has_non_repaint = (outcome.damage.bits() & !repaint_bits) != 0;
+                let initial_resolve = self.layout_epoch.get() == 0;
+                if initial_resolve || outcome.had_construct_damage || outcome.bg_attachment_changed
+                {
+                    self.pinned_candidates_epoch
+                        .set(self.pinned_candidates_epoch.get().wrapping_add(1));
+                }
+                if initial_resolve || outcome.layout_changed || has_non_repaint {
+                    self.layout_epoch
+                        .set(self.layout_epoch.get().wrapping_add(1));
+                } else if !outcome.damage.is_empty() || outcome.bg_attachment_changed {
+                    // Paint-only resolves keep layout_epoch warm so scroll excess survives
+                    // spinners; refresh pinned ink rects for outline/box-shadow/filter edits.
+                    if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
+                        *cache = None;
+                        drop(cache);
+                    }
+                }
+                let sticky_mode = if !self.sticky_collected.get() || outcome.had_construct_damage {
+                    crate::layout::scroll::StickyResolve::RescanAndApply
+                } else if outcome.layout_changed
+                    || has_non_repaint
+                    || self.sticky_scroll_dirty.get()
+                {
+                    crate::layout::scroll::StickyResolve::ApplyOnly
+                } else {
+                    crate::layout::scroll::StickyResolve::Skip
+                };
+                self.apply_sticky_after_resolve(sticky_mode);
             }
             Err(_) => {
+                self.cascade_panicked.set(true);
                 if let Ok(mut d) = self.doc.try_borrow_mut() {
                     d.as_mut().clear_style_snapshots();
                     d.as_mut().recover_from_layout_panic();
@@ -1171,9 +1532,12 @@ impl DomHandle {
         None
     }
 
-    /// Restyles without layout, which also starts fetching the web fonts the styles use.
+    /// Restyles without layout when styles are dirty, starting any pending `@font-face` fetches.
     #[wasm_bindgen(js_name = "flushStyles")]
     pub fn flush_styles(&self) {
+        if self.layout_mode.get() == LayoutMode::Off || !self.layout_dirty.style.get() {
+            return;
+        }
         self.ensure_style();
     }
 

@@ -111,6 +111,24 @@ fn pinned_rects_follow_the_page_scroll() {
         None,
         "a fixed background cannot be shifted"
     );
+
+    let fixed_only = DomHandle::new(
+        r#"<!DOCTYPE html><body style="margin:0;height:2000px"><div id="f" style="position:fixed;top:0;left:0;width:300px;height:40px"></div>"#,
+        "https://example.com/",
+    );
+    fixed_only.set_viewport(800, 600);
+    fixed_only.resolve_layout();
+    let f_only = fixed_only.query_selector("#f").unwrap() as f64;
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 0.0, 300.0, 40.0])
+    );
+    fixed_only.set_page_scroll(0.0, 700.0);
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 700.0, 300.0, 40.0]),
+        "fixed-only pinned rects must track page scroll without sticky nodes"
+    );
 }
 
 fn pinned_rect_of(style: &str) -> Option<Vec<f64>> {
@@ -170,9 +188,167 @@ fn pinned_rects_cover_pseudo_element_shadows() {
 }
 
 #[test]
+fn pinned_rects_drop_the_whole_set_past_the_page_script_cap() {
+    let pins = |n: usize, extra: &str| -> String {
+        let mut s: String = (0..n)
+            .map(|i| {
+                format!(
+                    r#"<div style="position:fixed;top:{}px;left:0;width:10px;height:10px"></div>"#,
+                    i * 10
+                )
+            })
+            .collect();
+        s.push_str(extra);
+        s
+    };
+    let hidden = r#"<div style="position:fixed;display:none;width:10px;height:10px"></div>"#;
+    for (count, extra, expected) in [
+        (8usize, "", Some(8)),
+        (8, hidden, Some(8)),
+        (9, "", None),
+        (9, hidden, None),
+    ] {
+        let dom = DomHandle::new(
+            &format!(
+                r#"<!DOCTYPE html><body style="margin:0">{}</body>"#,
+                pins(count, extra)
+            ),
+            "https://example.com/",
+        );
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        assert_eq!(
+            dom.pinned_rects().map(|r| r.len() / 5),
+            expected,
+            "{count} visible pins (extra={extra:?})"
+        );
+    }
+}
+
+#[test]
 fn pinned_rects_scale_a_transformed_shadow() {
     assert_eq!(
         pinned_rect_of("transform:scale(3);box-shadow:0 0 12px 2px black"),
         Some(vec![-296.0, -36.0, 1092.0, 312.0])
+    );
+}
+
+#[test]
+fn pinned_rects_scroll_misses_match_an_uncached_read() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+<div id="f" style="position:fixed;top:0;left:0;width:300px;height:40px"></div>
+<div style="height:370px"></div>
+<div id="s" style="position:sticky;top:50px;width:200px;height:20px"></div>
+<div style="height:3000px"></div>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let mut saw_sticky = false;
+    for y in [0.0, 370.0, 2400.0] {
+        dom.set_page_scroll(0.0, y);
+        let cached = dom.pinned_rects();
+        let fresh = DomHandle::new(html, "https://example.com/");
+        fresh.set_viewport(800, 600);
+        fresh.resolve_layout();
+        fresh.set_page_scroll(0.0, y);
+        assert_eq!(cached, fresh.pinned_rects(), "scroll {y}");
+        let rects = cached.expect("pinned rects");
+        saw_sticky |= (rects[7] - y - 50.0).abs() < 0.01;
+    }
+    assert!(saw_sticky, "a scroll offset must pin the sticky node");
+}
+
+#[test]
+fn pinned_rects_rescans_when_a_node_becomes_fixed() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><body style="margin:0"><div style="height:200px"></div>
+<div id="p" style="position:static;top:100px;left:100px;width:300px;height:40px"></div>
+<div style="height:2000px"></div>"#,
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert_eq!(dom.pinned_rects(), Some(Vec::new()));
+    let p = dom.query_selector("#p").unwrap() as u32;
+    dom.set_attribute(
+        p,
+        "style",
+        "position:fixed;top:100px;left:100px;width:300px;height:40px",
+    );
+    dom.resolve_layout();
+    dom.set_page_scroll(0.0, 40.0);
+    assert_eq!(
+        dom.pinned_rects(),
+        Some(vec![p as f64, 100.0, 140.0, 300.0, 40.0]),
+        "a node made fixed after the first read must be found"
+    );
+}
+
+#[test]
+fn pinned_rects_rescans_when_a_background_becomes_fixed() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><body style="margin:0"><div id="b" style="height:200px;background:linear-gradient(red,blue)"></div>
+<div id="p" style="position:fixed;top:0;left:0;width:300px;height:40px"></div>"#,
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let p = dom.query_selector("#p").unwrap() as f64;
+    assert_eq!(dom.pinned_rects(), Some(vec![p, 0.0, 0.0, 300.0, 40.0]));
+    let b = dom.query_selector("#b").unwrap() as u32;
+    dom.set_attribute(
+        b,
+        "style",
+        "height:200px;background:linear-gradient(red,blue) fixed",
+    );
+    dom.resolve_layout();
+    assert_eq!(
+        dom.pinned_rects(),
+        None,
+        "a fixed background added after the first read cannot be shifted"
+    );
+    dom.set_page_scroll(0.0, 100.0);
+    assert_eq!(
+        dom.pinned_rects(),
+        None,
+        "a cached unshiftable page stays unshiftable on scroll"
+    );
+    dom.set_attribute(
+        b,
+        "style",
+        "height:200px;background:linear-gradient(red,blue)",
+    );
+    dom.resolve_layout();
+    assert_eq!(
+        dom.pinned_rects(),
+        Some(vec![p, 0.0, 0.0, 300.0, 40.0]),
+        "removing the fixed background must restore the pinned rects"
+    );
+}
+
+#[test]
+fn pinned_rects_does_not_tick_animations_when_layout_clean() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><style>
+@font-face { font-family: "UnusedFace"; src: url("https://example.com/unused.woff2"); }
+@keyframes spin { from { opacity: 0.2; } to { opacity: 1; } }
+#a { animation: spin 10s linear infinite; width: 40px; height: 40px; }
+#p { position: fixed; top: 0; left: 0; width: 100px; height: 40px; }
+</style><body style="margin:0"><div id="p"></div><div id="a"></div>"#,
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let before = dom.resolve_counts();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _ = dom.pinned_rects();
+    let a = dom.query_selector("#a").unwrap() as u32;
+    let _ = dom.ink_rect(a);
+    let _ = dom.discover_pending_images();
+    dom.flush_styles();
+    assert_eq!(
+        dom.resolve_counts(),
+        before,
+        "pinned_rects, ink_rect, discover_pending_images, and flush_styles must not tick animations when layout is clean"
     );
 }

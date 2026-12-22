@@ -37,6 +37,18 @@ fn discover_pending_images_drains_data_uri_backgrounds() {
         pending, 0,
         "data: bg-image still pending after discovery — the JS drain would stall its full cap"
     );
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "data:image background must not trigger a second full layout resolve"
+    );
+    dom.pump_resource_messages();
+    dom.resolve_layout();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "empty pump_resource_messages must not re-resolve layout"
+    );
 }
 
 #[test]
@@ -147,5 +159,105 @@ fn backgrounds_without_a_url_keep_no_image_storage() {
     assert!(
         after_removal.is_empty(),
         "a removed image kept its slot: {after_removal}"
+    );
+}
+
+#[test]
+fn data_uri_img_lays_out_after_clean_settle_pass() {
+    let html = r##"<!DOCTYPE html>
+<html><body style="margin:0">
+<img id="i" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20width%3D%2760%27%20height%3D%2740%27%3E%3Crect%20width%3D%2760%27%20height%3D%2740%27%20fill%3D%27red%27/%3E%3C/svg%3E">
+</body></html>"##;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.layout_dirty.set(false);
+    let pending = dom.discover_pending_images();
+    assert_eq!(pending, 0, "data: image remained pending after discovery");
+    let img = dom.query_selector("#i").expect("img") as u32;
+    let doc = dom.doc_for_test().borrow();
+    let node = doc
+        .as_ref()
+        .get_node(crate::blitz_node_id(img))
+        .expect("img node");
+    let layout = node.final_layout();
+    assert!(
+        (layout.size.width - 60.0).abs() < 0.5 && (layout.size.height - 40.0).abs() < 0.5,
+        "data: SVG img box was {}x{}",
+        layout.size.width,
+        layout.size.height
+    );
+}
+
+#[test]
+fn discover_pending_images_relayouts_after_sync_data_font_delivery() {
+    let html = r#"<!DOCTYPE html>
+<html><head><style>
+  @font-face { font-family: "SyncFace"; src: url(data:font/woff2;base64,AA==); }
+  #s { width: 20px; height: 10px; font-family: "SyncFace", serif; }
+</style></head><body><div id="s">hello</div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(200, 200);
+    let s = dom.query_selector("#s").expect("div") as u32;
+    assert!(dom.ink_rect(s).is_some(), "div has a box");
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "the geometry read runs one standalone resolve"
+    );
+    assert!(
+        !dom.layout_dirty.get(),
+        "the standalone resolve left layout clean"
+    );
+    let pending = dom.discover_pending_images();
+    assert_eq!(pending, 0);
+    assert_eq!(
+        dom.resolve_counts()[0],
+        2,
+        "a sync data: font delivery queued before discovery must force relayout"
+    );
+}
+
+#[test]
+fn resolve_until_images_settle_without_sync_delivery_does_not_relayout() {
+    let html = r#"<!DOCTYPE html><html><body><div id="s" style="width:20px;height:10px">hello</div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(200, 200);
+    let s = dom.query_selector("#s").expect("div") as u32;
+    assert!(dom.ink_rect(s).is_some(), "div has a box");
+    assert_eq!(dom.resolve_counts()[0], 1);
+    dom.resolve_until_images_settle();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "no sync delivery and clean layout must not relayout"
+    );
+}
+
+#[test]
+fn pump_resource_messages_dirties_layout_only_when_messages_arrive() {
+    let dom = DomHandle::new(
+        "<!DOCTYPE html><html><head></head><body><p id=\"p\">x</p></body></html>",
+        "https://test.example/",
+    );
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 1);
+
+    let head = dom.query_selector("head").unwrap() as u32;
+    let link = dom.create_element("link");
+    assert!(dom.set_attribute(link, "rel", "stylesheet"));
+    assert!(dom.set_attribute(link, "href", "data:text/css,p{color:rgb(7,8,9)}"));
+    assert!(dom.append_child_node(head, link));
+    dom.layout_dirty.set(false);
+
+    dom.pump_resource_messages();
+    dom.resolve_layout();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        2,
+        "drained resource message must mark layout dirty"
+    );
+    let p = dom.query_selector("#p").unwrap() as u32;
+    assert_eq!(
+        dom.computed_style_value(p, "color").as_deref(),
+        Some("rgb(7, 8, 9)")
     );
 }

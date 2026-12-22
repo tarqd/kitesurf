@@ -252,6 +252,7 @@ export const targetDomain = defineDomain("Target", {
         );
         ctx.emit({
           method: "Target.attachedToTarget",
+          sessionId: req.sessionId,
           params: {
             sessionId,
             targetInfo: targetInfo(ctx, target),
@@ -273,6 +274,7 @@ export const targetDomain = defineDomain("Target", {
           );
           ctx.emit({
             method: "Target.attachedToTarget",
+            sessionId: req.sessionId,
             params: {
               sessionId,
               targetInfo: frameTargetInfo(frame),
@@ -367,6 +369,7 @@ export function ensureBrowserTarget(ctx: DispatchCtx): TargetState {
     screencastConfigurationBarrier: Promise.resolve(),
     screencastConfigurationVersion: 0,
     emulatedMedia: "screen",
+    scriptExecutionDisabled: false,
     refetchOnPushState: false,
     autoReloadUrl: null,
     autoReloadCount: 0,
@@ -550,6 +553,7 @@ export function createPageTarget(
     screencastConfigurationBarrier: Promise.resolve(),
     screencastConfigurationVersion: 0,
     emulatedMedia: "screen",
+    scriptExecutionDisabled: false,
     refetchOnPushState: false,
     autoReloadUrl: null,
     autoReloadCount: 0,

@@ -3,7 +3,7 @@ load("@npm//:typescript/package_json.bzl", tsc = "bin")
 load("@pptr_specs//:defs.bzl", PPTR_SPECS = "SPECS")
 load("@pw_specs//:defs.bzl", PW_SPECS = "SPECS")
 load("//bazel:checks.bzl", "node_test", "tsc_test", "workspace_configs")
-load("//bazel:executors.bzl", "PW", "WPT", "for_test")
+load("//bazel:executors.bzl", "WPT", "for_test")
 
 js_library(
     name = "wpt_shared",
@@ -14,6 +14,11 @@ js_library(
 js_library(
     name = "pw_shared",
     srcs = ["pw-shared.mjs"],
+)
+
+js_library(
+    name = "process_group",
+    srcs = ["process-group.mjs"],
 )
 
 js_library(
@@ -36,6 +41,7 @@ js_library(
     srcs = [
         "wpt-batched.mjs",
         "wpt-bucket.mjs",
+        "wpt-runtime.mjs",
         "wpt-collateral.mjs",
         "wpt-exec.mjs",
         "wpt-ref-cache.mjs",
@@ -44,6 +50,7 @@ js_library(
     data = ["//packages/engine:package_json"],
     deps = [
         ":engine_launcher",
+        ":process_group",
         ":wpt_shared",
         "//:node_modules/pngjs",
         "//:node_modules/puppeteer-core",
@@ -57,6 +64,7 @@ js_library(
     data = ["//packages/engine:package_json"],
     deps = [
         ":engine_launcher",
+        ":process_group",
         "//packages/engine:node_modules/miniflare",
         "//packages/engine:node_modules/wrangler",
     ],
@@ -116,7 +124,6 @@ js_library(
     srcs = [
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
-        "wasm-memory-views.mjs",
         "wasm-opt.mjs",
     ],
     visibility = [
@@ -143,6 +150,12 @@ js_binary(
     name = "wpt_bucket",
     data = [":wpt_runner"],
     entry_point = "wpt-bucket.mjs",
+    # The remote WPT pool runs one bucket at a time. Local buckets can run
+    # concurrently and must not compete for the same shared memory.
+    env = select({
+        "//bazel/bazelflare:bazelflare": {"KITESURF_WPT_SCRATCH": "/dev/shm"},
+        "//conditions:default": {},
+    }),
     visibility = ["//tests/wpt:__pkg__"],
 )
 
@@ -262,29 +275,34 @@ js_library(
 
 js_binary(
     name = "pw_spec",
-    data = [":pw_runner"],
+    data = [":pw_runner", "browser-workspace.mjs"],
     entry_point = "pw-spec.mjs",
     visibility = ["//tests/pw:__pkg__"],
 )
 
 js_binary(
     name = "pw_html_report",
+    data = ["browser-workspace.mjs"],
     entry_point = "pw-html-report.mjs",
     visibility = ["//tests/pw:__pkg__"],
 )
 
-js_binary(
-    name = "pptr_build",
-    data = [":pptr_checkout"] + glob(["patches/puppeteer/*.patch"]),
-    entry_point = "pptr-build.mjs",
-    visibility = ["//tests/pptr:__pkg__"],
-)
+[
+    js_binary(
+        name = suite + "_build",
+        data = glob(["patches/" + suite + "/*.patch"]),
+        entry_point = "browser-build.mjs",
+        visibility = ["//tests:__subpackages__"],
+    )
+    for suite in ["puppeteer", "playwright"]
+]
 
 js_binary(
     name = "pptr_spec",
     data = [
         ":pptr_checkout",
         ":pptr_runner",
+        "browser-workspace.mjs",
     ],
     entry_point = "pptr-spec.mjs",
     visibility = ["//tests/pptr:__pkg__"],
@@ -292,7 +310,7 @@ js_binary(
 
 js_binary(
     name = "wpt_inventory",
-    data = [":wpt_shared"],
+    data = [":wpt_shared", "wpt-runtime.mjs"],
     entry_point = "wpt-inventory.mjs",
     visibility = ["//tests/wpt:__pkg__"],
 )
@@ -423,8 +441,7 @@ _HELPERS_DATA = glob(["*.mjs"]) + [
     "//:node_modules/typescript",
     "//packages/engine:e2e_config",
     # wpt-engine.test.mjs serves a dist through the engine server, and workerd-config.test.mjs
-    # reads wrangler.jsonc with wrangler and runs docker/front.js on the server's workerd.
-    "//docker:front_js",
+    # reads wrangler.jsonc with wrangler and runs the generated config on the server's workerd.
     "//packages/engine-server:pkg",
     "//packages/engine:node_modules/wrangler",
     "//packages/engine:package_json",
@@ -435,8 +452,6 @@ _HELPERS_DATA = glob(["*.mjs"]) + [
     "//:wpt_tests",
 ]
 
-# check-dco.test.mjs builds Git fixtures. The pw profile's image carries git; without a configured
-# profile the test runs locally, as before.
 node_test(
     name = "helpers_test",
     args = glob(
@@ -447,12 +462,11 @@ node_test(
             "page-renderer-pdf-stream.test.mjs",
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
-            "wasm-memory-views.test.mjs",
             "wpt-compare.test.mjs",
         ],
     ),
-    data = _HELPERS_DATA,
-    exec_properties = for_test(PW),
+    data = _HELPERS_DATA + ["//bazel:fixture_git"],
+    env = {"KITESURF_TEST_GIT": "$(rlocationpath //bazel:fixture_git)"},
 )
 
 node_test(
@@ -483,6 +497,7 @@ node_test(
         "page-script-startup-input.test.mjs",
         "//:node_modules/typescript",
         "//packages/engine:startup_input_generator_source",
+        "//packages/page-script:font_loader_source",
         "//packages/page-script:startup_probe_source",
     ],
 )
@@ -494,18 +509,6 @@ node_test(
         "page-script-font-loader.test.mjs",
         "//:node_modules/typescript",
         "//packages/page-script:font_loader_source",
-    ],
-)
-
-# Runs wasm-bindgen's built glue and wasm under a modeled V8 embedder subarray cap.
-node_test(
-    name = "wasm_memory_views_test",
-    size = "medium",
-    args = ["wasm-memory-views.test.mjs"],
-    data = [
-        "wasm-memory-views.mjs",
-        "wasm-memory-views.test.mjs",
-        "//packages/core/pkg",
     ],
 )
 
@@ -525,13 +528,14 @@ js_test(
     args = ["--check"],
     data = [
         "webidl-ts-types.mjs",
+        "//bazel:wpt_idl",
         "//:node_modules/webidl2",
         "//:wpt_revision",
         "//packages/dom-shim:webidl_generated",
         "//packages/engine/test/e2e:idl_gaps",
     ],
     entry_point = "generate-webidl-bindings.mjs",
-    env_inherit = ["KITESURF_WPT_DIR"],
+    env = {"KITESURF_WPT_IDL": "$(rlocationpath //bazel:wpt_idl)"},
     exec_properties = for_test(WPT),
 )
 

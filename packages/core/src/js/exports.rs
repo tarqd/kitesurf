@@ -102,6 +102,12 @@ pub fn ks_bridge_buffer_bytes(v: JsValue) -> JsValue {
     super::boa_bridge::boa_buffer_bytes(&v).map_or(JsValue::UNDEFINED, Into::into)
 }
 
+// Captures pristine V8 realm intrinsics before page scripts run so Boa can boot lazily.
+#[wasm_bindgen]
+pub fn ks_snapshot_v8_intrinsics() {
+    super::boa_bridge::snapshot_v8_intrinsics();
+}
+
 // O(1) clone-shim gate: a page that never minted a wrapper skips the
 // O(graph) pre-scan on every structuredClone outright.
 #[wasm_bindgen]
@@ -121,14 +127,15 @@ pub fn ks_boa_force_collect() -> String {
     )
 }
 
+/// The literal `importScripts` URLs of a classic worker script, for the engine to prefetch.
+#[wasm_bindgen]
+pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
+    crate::js::import_scripts::import_scripts_literals(src)
+}
+
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
-    use boa_engine::{Context, Source};
-    let mut ctx = Context::default();
-    match ctx.eval(Source::from_bytes(src.as_bytes())) {
-        Ok(v) => v.display().to_string(),
-        Err(e) => format!("boa error: {}", e),
-    }
+    super::boa_eval::eval_sync_source(src)
 }
 
 #[wasm_bindgen]

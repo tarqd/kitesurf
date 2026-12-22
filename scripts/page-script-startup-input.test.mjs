@@ -8,10 +8,17 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
-const compilerOptions = { module: ts.ModuleKind.CommonJS, esModuleInterop: true };
+const compilerOptions = {
+  module: ts.ModuleKind.CommonJS,
+  target: ts.ScriptTarget.ES2022,
+  esModuleInterop: true,
+};
 const compile = (source) => ts.transpileModule(source, { compilerOptions }).outputText;
 const engineCode = compile(
   readFileSync(new URL("../packages/engine/src/eval/page-script.ts", import.meta.url), "utf8"),
+);
+const sourceScanCode = compile(
+  readFileSync(new URL("../packages/page-script/src/source-scan.ts", import.meta.url), "utf8"),
 );
 const probeCode = compile(
   readFileSync(new URL("../packages/page-script/src/startup-probe.ts", import.meta.url), "utf8"),
@@ -40,6 +47,10 @@ function dependency(values = {}) {
   );
 }
 
+const sourceScan = execute(sourceScanCode);
+const cachedFonts = new Map();
+let bufferCopies = [];
+let uaFontProfile = null;
 const engine = execute(
   engineCode,
   {
@@ -51,6 +62,7 @@ const engine = execute(
       INTERNAL_STATE_SOURCE: "internal state",
       PAGE_SCRIPT_SOURCE: "page script",
     }),
+    "@kitesurf/page-script/source-scan": dependency(sourceScan),
     "./page-script-rpc-session.ts": dependency(),
     "../tracing.ts": dependency(),
     "../tracing-local.ts": dependency({ localTraceParentProps: () => ({}) }),
@@ -64,21 +76,32 @@ const engine = execute(
       dropStashedPageModules: () => {},
       stashPageModules: () => "test-modules-id",
     }),
+    "./outbound.ts": dependency({
+      assetCacheRetainedBytes: () => cachedFonts.size,
+      getCachedAssetByteLength: (path) => cachedFonts.get(path)?.byteLength,
+      getCachedAssetBuffer: (path) => {
+        bufferCopies.push(path);
+        return cachedFonts.get(path);
+      },
+    }),
+    "../wasm.ts": dependency({
+      getUaFontProfile: () => uaFontProfile,
+    }),
   },
   { crypto: { randomUUID: () => "test-uuid" }, URL },
 );
 
 // Captures the generated startup module by recording it in LOADER.load and throwing.
-function startupModule(startupInput) {
+function captureLoadModules(startupInput) {
   const sentinel = new Error("captured LOADER.load");
-  let source;
+  let modules;
   assert.throws(
     () =>
       engine.getOrCreatePageScript({
         env: {
           LOADER: {
             load: (options) => {
-              source = options.modules["__ks_startup_probe_input.js"];
+              modules = options.modules;
               throw sentinel;
             },
           },
@@ -91,8 +114,12 @@ function startupModule(startupInput) {
       }),
     (error) => error === sentinel,
   );
-  assert.equal(typeof source, "string");
-  return source;
+  assert.equal(typeof modules["__ks_startup_probe_input.js"], "string");
+  return modules;
+}
+
+function startupModule(startupInput) {
+  return captureLoadModules(startupInput)["__ks_startup_probe_input.js"];
 }
 
 function startupExports(source) {
@@ -180,12 +207,126 @@ test("other startup inputs survive generation and reach the probe", () => {
   assert.equal(generated.fontProfile, "macos");
   // The descriptors come from the generated module's realm, so compare them as plain JSON.
   assert.deepEqual(JSON.parse(JSON.stringify(generated.scriptDescriptors)), [
-    { src: "/app.js", kind: "classic", body: "body", prefetchedLength: 6 },
+    { src: "/app.js", kind: "classic", bodyLength: 4, prefetchedLength: 6 },
   ]);
 
   const snapshot = startupSnapshot(generated);
   assert.equal(snapshot.url, input.url);
   assert.equal(snapshot.hasCookies, true);
   assert.equal(snapshot.scriptDescriptorCount, 1);
+  assert.equal(snapshot.scriptDescriptorSample[0].bodyLen, 4);
   assert.equal(snapshot.scriptDescriptorSample[0].prefetchedLen, 6);
+});
+
+test("cached core shaping UA fonts are inlined as data modules when fontDefer is false", () => {
+  const sansBuf = new Uint8Array([1, 2, 3]).buffer;
+  const monoBuf = new Uint8Array([7, 8, 9]).buffer;
+  const serifBuf = new Uint8Array([4, 5, 6]).buffer;
+  uaFontProfile = {
+    serifOnDemand: true,
+    faces: ["/fonts/Sans.ttf", "", "", "", "/fonts/Serif.ttf", "", "", "", ""],
+  };
+  cachedFonts.set("/fonts/Sans.shaping.otf", sansBuf);
+  cachedFonts.set("/fonts/NotoSansMono.shaping.otf", monoBuf);
+  cachedFonts.set("/fonts/Serif.shaping.otf", serifBuf);
+  try {
+    // Pages without monospace markup omit the 102 KB mono shaping face.
+    const plainModules = captureLoadModules({ fontDefer: false, html: "<p>hello</p>" });
+    assert.equal(plainModules["__ks_font_0.bin"]?.data, sansBuf);
+    assert.equal(plainModules["__ks_font_1.bin"], undefined);
+
+    // Pages with monospace markup inline NotoSansMono.shaping.otf beside the core UA faces.
+    const monoModules = captureLoadModules({ fontDefer: false, html: "<code>x</code>" });
+    const source = monoModules["__ks_startup_probe_input.js"];
+    assert.equal(monoModules["__ks_font_0.bin"]?.data, sansBuf);
+    assert.equal(monoModules["__ks_font_1.bin"]?.data, monoBuf);
+    assert.equal(monoModules["__ks_font_2.bin"], undefined);
+    const exports = execute(compile(source), {
+      "./__ks_font_0.bin": dependency({ default: sansBuf }),
+      "./__ks_font_1.bin": dependency({ default: monoBuf }),
+    });
+    assert.equal(exports.inlinedFonts["/fonts/Sans.shaping.otf"], sansBuf);
+    assert.equal(exports.inlinedFonts["/fonts/NotoSansMono.shaping.otf"], monoBuf);
+    assert.equal(exports.inlinedFonts["/fonts/Serif.shaping.otf"], undefined);
+
+    const evalInlined = (modules) => {
+      const src = modules["__ks_startup_probe_input.js"];
+      const imports = {};
+      for (const [k, v] of Object.entries(modules)) {
+        if (k.startsWith("__ks_font_")) imports[`./${k}`] = dependency({ default: v.data });
+      }
+      return execute(compile(src), imports).inlinedFonts;
+    };
+
+    // fontScan selects full faces for outline-demanded groups and shaping faces for the rest.
+    const sansFull = new Uint8Array([10, 11]).buffer;
+    const symFull = new Uint8Array([12, 13]).buffer;
+    const symShaping = new Uint8Array([16, 17]).buffer;
+    const cjkShaping = new Uint8Array([14, 15]).buffer;
+    const cjkFull = new Uint8Array([18, 19]).buffer;
+    cachedFonts.set("/fonts/Sans.ttf", sansFull);
+    cachedFonts.set("/fonts/NotoSansSymbols.ttf", symFull);
+    cachedFonts.set("/fonts/NotoSansSymbols.shaping.otf", symShaping);
+    cachedFonts.set("/fonts/NotoSansCJKsc-Regular.shaping.otf", cjkShaping);
+    cachedFonts.set("/fonts/NotoSansCJKsc-Regular.woff2", cjkFull);
+    const scopedHtml = "<p>漢字</p><svg><text>✓</text></svg>";
+    const scopedScan = sourceScan.scanSourceFonts(scopedHtml);
+    const scopedInlined = evalInlined(
+      captureLoadModules({ fontDefer: false, html: scopedHtml, fontScan: scopedScan }),
+    );
+    assert.equal(scopedInlined["/fonts/Sans.ttf"], sansFull);
+    assert.equal(scopedInlined["/fonts/NotoSansSymbols.ttf"], symFull);
+    assert.equal(scopedInlined["/fonts/NotoSansCJKsc-Regular.shaping.otf"], cjkShaping);
+    assert.equal(scopedInlined["/fonts/Serif.ttf"], undefined);
+    assert.equal(scopedInlined["/fonts/Serif.shaping.otf"], undefined);
+
+    // pixelFree sessions always load shaping faces even when SVG contains non-Latin glyphs.
+    const pixelFreeInlined = evalInlined(
+      captureLoadModules({
+        fontDefer: false,
+        pixelFree: true,
+        html: scopedHtml,
+        fontScan: scopedScan,
+      }),
+    );
+    assert.equal(pixelFreeInlined["/fonts/Sans.shaping.otf"], sansBuf);
+    assert.equal(pixelFreeInlined["/fonts/NotoSansSymbols.shaping.otf"], symShaping);
+    assert.equal(pixelFreeInlined["/fonts/NotoSansCJKsc-Regular.shaping.otf"], cjkShaping);
+    assert.equal(pixelFreeInlined["/fonts/Sans.ttf"], undefined);
+    assert.equal(pixelFreeInlined["/fonts/NotoSansSymbols.ttf"], undefined);
+
+    // Full-outline mode (<canvas>) includes full CJK when cached and within the 6 MiB budget.
+    const canvasHtml = "<canvas width=10 height=10></canvas><p>漢字</p>";
+    const canvasInlined = evalInlined(
+      captureLoadModules({
+        fontDefer: false,
+        html: canvasHtml,
+        fontScan: sourceScan.scanSourceFonts(canvasHtml),
+      }),
+    );
+    assert.equal(canvasInlined["/fonts/Sans.ttf"], sansFull);
+    assert.equal(canvasInlined["/fonts/NotoSansCJKsc-Regular.woff2"], cjkFull);
+    assert.equal(canvasInlined["/fonts/NotoSansCJKsc-Regular.shaping.otf"], undefined);
+
+    // 6 MiB cap selects smaller faces first and avoids copying rejected over-budget buffers.
+    cachedFonts.clear();
+    const bigBuf = new Uint8Array(4 * 1024 * 1024).buffer;
+    const medBuf = new Uint8Array(3 * 1024 * 1024).buffer;
+    const smallBuf = new Uint8Array(1024).buffer;
+    cachedFonts.set("/fonts/Sans.ttf", bigBuf);
+    cachedFonts.set("/fonts/NotoSansSymbols.ttf", medBuf);
+    cachedFonts.set("/fonts/NotoSansCJKsc-Regular.shaping.otf", smallBuf);
+    bufferCopies = [];
+    const cappedInlined = evalInlined(
+      captureLoadModules({ fontDefer: false, html: scopedHtml, fontScan: scopedScan }),
+    );
+    assert.equal(cappedInlined["/fonts/NotoSansCJKsc-Regular.shaping.otf"], smallBuf);
+    assert.equal(cappedInlined["/fonts/NotoSansSymbols.ttf"], medBuf);
+    assert.equal(cappedInlined["/fonts/Sans.ttf"], undefined);
+    assert.equal(bufferCopies.includes("/fonts/Sans.ttf"), false);
+  } finally {
+    cachedFonts.clear();
+    bufferCopies = [];
+    uaFontProfile = null;
+  }
 });

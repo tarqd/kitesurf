@@ -6,16 +6,21 @@
 
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
 import { registerEngineWasmProbe } from "./engine-wasm-probe.ts";
 import { setDomFactory } from "./cdp/dom-release.ts";
-import { forEachUtf8Chunk } from "./utf8-chunks.ts";
+import { setTextCodec } from "./text-store.ts";
+import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "./utf8-chunks.ts";
 import {
   initSync,
   DomHandle,
   DocScanner,
+  ZlibTextEncoder,
+  ZlibTextDecoder,
   ks_parse_stylesheet_structured,
   ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
+  uaFontProfile as ks_ua_font_profile,
   __setBridgeFetchResource,
 } from "kitesurf-core";
 
@@ -84,6 +89,53 @@ export function createDom(html: string, baseUrl: string, scripting: boolean): Do
 
 setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));
 
+const ZLIB_ENCODE_CHUNK_UNITS = 32 * 1024;
+const ZLIB_DECODE_CHUNK_BYTES = 64 * 1024;
+
+// Compress only once core wasm is already initialized so retention never forces eager initSync.
+let zlibUtf8Decoder: TextDecoder | null = null;
+
+setTextCodec({
+  compress(text: string): Uint8Array | null {
+    if (!initialized) return null;
+    const encoder = new ZlibTextEncoder();
+    try {
+      forEachUtf8Chunk(text, ZLIB_ENCODE_CHUNK_UNITS, (chunk) => {
+        encoder.push(chunk);
+      });
+      return encoder.finish();
+    } finally {
+      encoder.free();
+    }
+  },
+  decompress(bytes: Uint8Array, maxUtf8Bytes: number): string {
+    ensureInit();
+    const decoder = new ZlibTextDecoder(bytes, maxUtf8Bytes);
+    const utf8 = (zlibUtf8Decoder ??= new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }));
+    const parts: string[] = [];
+    try {
+      for (;;) {
+        const chunk = decoder.readChunk(ZLIB_DECODE_CHUNK_BYTES);
+        if (chunk.byteLength === 0) break;
+        parts.push(utf8.decode(chunk, { stream: true }));
+      }
+      const tail = utf8.decode();
+      if (tail.length > 0) parts.push(tail);
+      return parts.length === 1 ? (parts[0] ?? "") : parts.join("");
+    } catch (err) {
+      // Discard the streaming decoder after a fatal error so no buffered bytes leak into the next
+      // decompression call.
+      zlibUtf8Decoder = null;
+      throw err;
+    } finally {
+      decoder.free();
+    }
+  },
+});
+
 export interface ScannedScript {
   src: string | null;
   kind: "classic" | "module";
@@ -126,26 +178,44 @@ export interface DocScan {
   scripts: ScannedScript[];
   iframes: ScannedIframe[];
   modulePreloads: ScannedModulePreload[];
+  source?: NavigateSourceScan;
 }
 
-// UTF-16 units encoded per scan push.
+// UTF-16 units encoded per scan push, and raw UTF-8 bytes pushed per chunk.
 const SCAN_CHUNK_UNITS = 32 * 1024;
+const SCAN_CHUNK_BYTES = 64 * 1024;
 
 /**
  * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session.
+ * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
  */
-export function scanDocument(html: string): DocScan {
+export function scanDocument(html: string | Uint8Array): DocScan {
   ensureInit();
   const scanner = new DocScanner();
   try {
-    forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    } else {
+      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => scanner.push(bytes));
+    }
   } catch (error) {
     scanner.free();
     throw error;
   }
-  // `finish` consumes the scanner.
-  return JSON.parse(scanner.finish()) as DocScan;
+  // `finishParts` consumes the scanner: JSON with inline bodies blanked, plus those bodies.
+  const [metaJson, bodies] = scanner.finishParts() as [string, Array<string | undefined>];
+  const scan = JSON.parse(metaJson) as DocScan;
+  if (bodies.length !== scan.scripts.length) {
+    throw new Error(
+      `DocScanner.finishParts length mismatch: ${bodies.length} bodies for ${scan.scripts.length} scripts`,
+    );
+  }
+  for (let i = 0; i < bodies.length; i += 1) {
+    const body = bodies[i];
+    const script = scan.scripts[i];
+    if (body !== undefined && script !== undefined) script.body = body;
+  }
+  return scan;
 }
 
 export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];
@@ -256,4 +326,37 @@ export function extractScriptDescriptorsFromDom(dom: DomHandle | null): ParentSc
     });
   }
   return out;
+}
+
+export interface EngineUaFontProfile {
+  faces: string[];
+  serifOnDemand: boolean;
+  latinFallback: boolean;
+}
+
+const uaFontProfileCache = new Map<string, EngineUaFontProfile>();
+
+export function getUaFontProfile(name: string): EngineUaFontProfile | null {
+  const cached = uaFontProfileCache.get(name);
+  if (cached !== undefined) return cached;
+  ensureInit();
+  const raw = ks_ua_font_profile(name);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "faces" in parsed &&
+    Array.isArray(parsed.faces) &&
+    parsed.faces.every((f): f is string => typeof f === "string")
+  ) {
+    const profile: EngineUaFontProfile = {
+      faces: parsed.faces,
+      serifOnDemand: "serifOnDemand" in parsed && parsed.serifOnDemand === true,
+      latinFallback: "latinFallback" in parsed && parsed.latinFallback === true,
+    };
+    uaFontProfileCache.set(name, profile);
+    return profile;
+  }
+  return null;
 }

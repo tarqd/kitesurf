@@ -106,7 +106,7 @@ Run the checks that cover what you changed rather than every lane in the repo.
   `corepack enable` to use it.
 - Bazelisk, installed as `bazel`. Bazel builds and tests everything, and fetches
   its own Rust toolchains, wasm-bindgen, and binaryen.
-- On macOS, GNU tar (`brew install gnu-tar`).
+- On macOS, the Apple developer tools and macOS SDK.
 - On Linux, GCC with the libstdc++ development files (`sudo apt install g++`
   on Debian and Ubuntu). rules_rust links its host tools with `-lstdc++`, so
   without them the build stops at `cannot find -lstdc++`.
@@ -133,10 +133,36 @@ common --local_resources=cpu=2 --local_resources=memory=2800 --jobs=2
 ```
 
 Maintainers with a Cloudflare Access login can add `--config=bazelflare` to any
-Bazel command on Linux x86-64. It runs every action on bazelflare, the remote
-execution service CI builds on, and reads the cache main's CI writes. Log in
+Bazel command to build on the same Linux x86-64 executors as CI and read
+the cache main's CI writes. `bazel run` launches on the client. Log in
 once with `cloudflared access login https://bazelflare.kitesurf.workers.dev`.
 Everyone else builds locally, as above.
+
+### Testing the native toolchain
+
+Bazelflare uses Clang and lld from LLVM 22.1.8 with Chromium's Debian
+Bullseye sysroot by default. Local Linux x86-64 and arm64 builds can opt
+in with `--config=sysroot`. The first build downloads the LLVM release
+(about 2 GB on x86-64). Native Apple Silicon builds keep the selected Apple
+developer tools and macOS SDK. The wasm32 target still uses rust-lld.
+
+```bash
+bazel test --config=bazelflare //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test
+bazel test --config=sysroot //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test
+```
+
+The manual C++ test checks the headers used during compilation and runs
+the linked binary. The Rust test also exercises host build scripts.
+The target sysroot does not supply the tools' own runtime libraries.
+Bazelflare pins the generic Linux image by a digest-based name in
+`bazel/bazelflare/BUILD.bazel`, so changing the loader, libraries or shell
+changes remote action keys. Provision the new name before switching to it.
+Local builds still use the host runtime, including the installed SDK on macOS.
+
+Maintainers can select **Check native and remote Bazel builds from Apple
+Silicon** when running the CI workflow manually. It checks both toolchains
+on the same Mac, prepares the browser workspaces and WPT inventory locally,
+and runs representative browser and WPT actions on Linux.
 
 ## Checks
 
@@ -151,11 +177,32 @@ Pass a file-name substring to `test:e2e` to run only the files you touched. For
 Rust changes, also run `pnpm run test:rust` and `pnpm run lint:rust` (the Rust
 gates as Bazel tests). CI runs
 the build, the checks, the Rust host tests, the vitest suite, the e2e suite, the
-Playwright and Puppeteer lanes and the WPT expectations gate
+Playwright and Puppeteer lanes, Test262 and the WPT expectations gate
 (`scripts/wpt-ci.sh`). CI builds on bazelflare, except for a pull request from a
 fork: GitHub gives its jobs no token to authenticate with, so they build on the
 runner, which takes longer, and skip the e2e suite, the Playwright and Puppeteer
-lanes and the WPT gate, which main runs once the change merges.
+lanes, Test262 and the WPT gate, which main runs once the change merges.
+
+Run `bazel test --config=bazelflare --test_output=all //tests/test262:gate`
+to check native Boa, not the Wasm bridge. Bazel builds Boa's own tester
+offline using its locked dependencies and the core's patched crate sources.
+The Test262 archive must match the commit in Boa's `test262_config.toml`.
+When updating Boa, update the two pins in `MODULE.bazel` together.
+The gate compares each file with `tests/test262/expectations.txt`: `F` means
+a known failure, `I` means ignored by Boa, and unlisted tests must pass.
+Review differences before updating expectations, including unexpected passes.
+
+Bazel fetches pinned archives for the browser suites. The Playwright and
+Puppeteer actions use the upstream lockfiles to fetch npm tarballs, build
+each workspace offline, and unpack a private copy for each spec. Update the
+commit and checksum in `MODULE.bazel` together with the corresponding setup
+script's tag. For WPT, `pnpm run wpt:setup --update` records the revision
+and archive checksum. Bazel tries `deps.kitesurf.dev` first and falls back
+to GitHub for the same revision. Both sources must match the pinned SHA-256.
+GitHub can recompress a source archive without changing the commit. If a
+checksum stops matching, verify the extracted tree against the pinned commit
+before refreshing the checksum. The Bazel lanes do not use a developer's
+local checkout of any of these suites.
 
 ## Commits
 

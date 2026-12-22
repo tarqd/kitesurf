@@ -276,3 +276,53 @@ fn ltr_counterparts_keep_the_same_overflow() {
         "LTR document with a 2000px child must keep ~1200px scroll_width; got {width}"
     );
 }
+
+#[test]
+fn a_transformed_child_keeps_the_scroller_border_out_of_the_excess() {
+    let html = r#"<!doctype html><html><head><style>
+      body { margin: 0; }
+      #scroller {
+        width: 200px;
+        height: 100px;
+        border: 10px solid;
+        overflow: auto;
+        position: relative;
+      }
+      #shifted { width: 300px; height: 40px; transform: translateX(10px); }
+    </style></head><body><div id="scroller"><div id="shifted"></div></div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+
+    let scroller_id = dom.query_selector("#scroller").expect("#scroller") as u32;
+    let info = dom.read_scroll_info(scroller_id).expect("scroller info");
+    // The border box is 220px and the padding box 210px; the shifted child ends
+    // at 320px, so 110px of it is excess past the padding box.
+    assert_eq!(info.client_width, 200.0);
+    assert_eq!(info.scroll_width, 110.0);
+}
+
+#[test]
+fn nontransformed_sticky_sibling_does_not_grow_scroll_height_when_scrolled() {
+    let html = r#"<!doctype html><html style="height:100%"><body style="margin:0;height:600px">
+      <div style="height:700px"></div>
+      <div style="height:10px;width:10px;transform:translateX(1px)"></div>
+      <div id="s" style="position:sticky;bottom:0;height:50px;width:100px"></div>
+      </body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+
+    let root_id = dom.query_selector("html").expect("html") as u32;
+    let initial = dom
+        .read_scroll_info(root_id)
+        .expect("root scroll info")
+        .scroll_height;
+    assert_eq!(initial, 160.0);
+    dom.set_page_scroll(0.0, 300.0);
+    let scrolled = dom
+        .read_scroll_info(root_id)
+        .expect("root scroll info")
+        .scroll_height;
+    assert_eq!(scrolled, initial);
+}

@@ -4,7 +4,7 @@
 
 // Builds one page generation's DOM shim and wires its document, Window, and PageScript hooks.
 
-import type { DomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
+import type { DomHandle, KsNodeIdentity, KsStartupScan } from "../../core/pkg/kitesurf_core";
 import type { BuildDocumentOpts } from "./state.js";
 
 import { getInternalState } from "./internal-state.js";
@@ -35,6 +35,7 @@ import { elementAttributes } from "./element/element.js";
 import {
   installInitialNamedGlobals,
   installNamedPropertiesObject,
+  namedPropertiesObject,
   installWindow,
 } from "./window.js";
 import {
@@ -43,6 +44,7 @@ import {
   setNodePeek,
   setMakeNodeList,
   setMakeHtmlCollection,
+  setMakeChildrenCollection,
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
   setCloneSteps,
@@ -59,8 +61,17 @@ import {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  applyNodeInfo,
 } from "./node-base.js";
-import { finalizeGeneratedInterfaces, finalizeInterface, idlInterfaceMeta } from "./webidl.js";
+import {
+  BRANDED_NODE,
+  CHILD_NODE_METHODS,
+  PARENT_NODE_METHODS,
+  finalizeGeneratedInterfaces,
+  finalizeInterface,
+  idlInterfaceMeta,
+  installAsOwn,
+} from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
 import {
   GLOBAL_EVENT_HANDLERS,
@@ -72,32 +83,6 @@ import {
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
   ValidityStateImpl,
-  HTMLInputElement,
-  HTMLTextAreaElement,
-  HTMLSelectElement,
-  HTMLOptionElement,
-  HTMLOptGroupElement,
-  HTMLButtonElement,
-  HTMLLabelElement,
-  HTMLFieldSetElement,
-  HTMLOutputElement,
-  HTMLProgressElement,
-  HTMLMeterElement,
-  HTMLFormElement,
-  HTMLAnchorElement,
-  HTMLAreaElement,
-  HTMLImageElement,
-  HTMLTitleElement,
-  HTMLScriptElement,
-  HTMLLinkElement,
-  HTMLMetaElement,
-  HTMLStyleElement,
-  HTMLBaseElement,
-  HTMLTableElement,
-  HTMLTableRowElement,
-  HTMLTableSectionElement,
-  HTMLDetailsElement,
-  HTMLDialogElement,
   resolveElementClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -111,7 +96,7 @@ import {
   DOMRectReadOnly,
   DOMRectList,
 } from "./element/index.js";
-import { activateLabel } from "./element/element.js";
+import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import {
   AbstractRangeImpl,
   RangeImpl,
@@ -146,6 +131,7 @@ import {
   NamedNodeMapCls,
   makeNodeList,
   makeHtmlCollection,
+  makeChildrenCollection,
   makeDOMTokenList,
   makeNamedNodeMap,
   scopedQuerySelector,
@@ -203,6 +189,12 @@ import {
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
+import {
+  Observable,
+  Subscriber,
+  finalizeObservableInterfaces,
+  installEventTargetWhen,
+} from "./observable.js";
 
 function ksState() {
   return getInternalState();
@@ -463,7 +455,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         !cached._info ||
         cached._info.localName === info.localName;
       if (cachedType === info.nodeType && tagStable) {
-        cached._info = info;
+        applyNodeInfo(cached, info);
         cached._typeCheckSeq = ksState().mutationSeq | 0;
         cached._attrFlatCache = null;
         return cached;
@@ -512,117 +504,16 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const DOCUMENT_ID = dom.documentNodeId();
 
-  installIdlHandlersOn(DocumentImpl.prototype);
-
-  // An interface class: what these helpers read off it.
-  type InterfaceClass = { readonly prototype: object };
-  function installAsOwn(
-    target: InterfaceClass | null | undefined,
-    sourceProto: object | null | undefined,
-    names: string[],
-  ) {
-    if (!target || !target.prototype || !sourceProto) return;
-    for (const name of names) {
-      if (Object.prototype.hasOwnProperty.call(target.prototype, name)) {
-        const existing = Object.getOwnPropertyDescriptor(target.prototype, name);
-        if (existing && existing.enumerable === false && existing.configurable !== false) {
-          try {
-            Object.defineProperty(target.prototype, name, { ...existing, enumerable: true });
-          } catch {}
-        }
-        continue;
-      }
-      const desc = Object.getOwnPropertyDescriptor(sourceProto, name);
-      if (!desc) continue;
-      try {
-        const newDesc: PropertyDescriptor = {
-          configurable: true,
-          enumerable: true,
-        };
-        if (desc.get || desc.set) {
-          newDesc.get = desc.get;
-          newDesc.set = desc.set;
-        } else {
-          newDesc.value = desc.value;
-          newDesc.writable = true;
-        }
-        Object.defineProperty(target.prototype, name, newDesc);
-      } catch {}
-    }
-  }
-  const CHILD_NODE_METHODS = ["before", "after", "replaceWith", "remove"];
-  const PARENT_NODE_METHODS = ["append", "prepend", "replaceChildren"];
-  for (const cls of [Element, CharacterDataNode, DocumentTypeNode]) {
+  for (const cls of [CharacterDataNode, DocumentTypeNode]) {
     installAsOwn(cls, NodeBase.prototype, CHILD_NODE_METHODS);
   }
-  for (const cls of [Element, DocumentImpl, DocumentFragmentImpl]) {
+  for (const cls of [DocumentImpl, DocumentFragmentImpl]) {
     installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
   }
   installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
-
-  function forceEnumerableProtoOwnProps(klass: InterfaceClass | null | undefined) {
-    if (!klass || !klass.prototype) return;
-    const proto = klass.prototype;
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      if (name === "constructor") continue;
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (!desc) continue;
-      if (desc.enumerable === true) continue;
-      if (desc.configurable === false) continue;
-      try {
-        Object.defineProperty(proto, name, { ...desc, enumerable: true });
-      } catch {}
-    }
-  }
-  for (const cls of [
-    NodeBase,
-    Element,
-    HTMLElement,
-    CharacterDataNode,
-    DocumentTypeNode,
-    DocumentImpl,
-    DocumentFragmentImpl,
-    HTMLInputElement,
-    HTMLTextAreaElement,
-    HTMLSelectElement,
-    HTMLOptionElement,
-    HTMLOptGroupElement,
-    HTMLButtonElement,
-    HTMLLabelElement,
-    HTMLFieldSetElement,
-    HTMLOutputElement,
-    HTMLProgressElement,
-    HTMLMeterElement,
-    HTMLFormElement,
-    HTMLAnchorElement,
-    HTMLAreaElement,
-    HTMLImageElement,
-    HTMLLinkElement,
-    HTMLScriptElement,
-    HTMLMetaElement,
-    HTMLStyleElement,
-    HTMLBaseElement,
-    HTMLTableElement,
-    HTMLTableRowElement,
-    HTMLTableSectionElement,
-    HTMLTitleElement,
-    HTMLDetailsElement,
-    HTMLDialogElement,
-  ]) {
-    forceEnumerableProtoOwnProps(cls);
-  }
-  if (!Object.prototype.hasOwnProperty.call(Element.prototype, "webkitMatchesSelector")) {
-    Object.defineProperty(Element.prototype, "webkitMatchesSelector", {
-      value: function (selector: string) {
-        return this.matches(selector);
-      },
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-  }
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
+  setMakeChildrenCollection(makeChildrenCollection);
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
   setCloneSteps(runCloneSteps, runCloneStepsDeep);
@@ -630,26 +521,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
 
-  const document = new DocumentImpl();
-  document._doctypeMarker = opts.doctypeMarker ?? null;
-  cache.set(DOCUMENT_ID, document);
-  setDocumentImpl(document);
-
-  const { window, Window } = installWindow(document);
-  installNamedPropertiesObject();
-  installInitialNamedGlobals();
-
-  createModelContext({
-    getWindow: () => window,
-    getDocument: () => document,
-    getOrigin: () => {
-      try {
-        return new URL(getCurrentUrl()).origin;
-      } catch {
-        return "";
-      }
-    },
-  });
+  // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
+  // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).
   {
     const mcDescriptor = Object.getOwnPropertyDescriptor(
       {
@@ -665,10 +538,38 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     Object.defineProperty(DocumentImpl.prototype, "modelContext", mcDescriptor);
     Object.defineProperty(ParsedDocument.prototype, "modelContext", mcDescriptor);
   }
+  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DocumentImpl.prototype);
 
-  const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true };
+  const document = new DocumentImpl();
+  document._doctypeMarker = opts.doctypeMarker ?? null;
+  cache.set(DOCUMENT_ID, document);
+  setDocumentImpl(document);
+
+  const { window, Window } = installWindow(document);
+  installNamedPropertiesObject();
+  const startupScan: KsStartupScan = dom.startupScan();
+  installInitialNamedGlobals(startupScan.namedIds);
+
+  createModelContext({
+    getWindow: () => window,
+    getDocument: () => document,
+    getOrigin: () => {
+      try {
+        return new URL(getCurrentUrl()).origin;
+      } catch {
+        return "";
+      }
+    },
+  });
+
+  installEventTargetWhen(KsEventTarget.prototype);
+  installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
+  finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
+  // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
+  // html-element.ts runs; finalizeInterface skips members it already wrapped.
   finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
   finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
   finalizeInterface(
@@ -721,9 +622,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(DocumentFragmentImpl, idlInterfaceMeta("DocumentFragment", BRANDED_NODE));
   finalizeInterface(ShadowRootImpl, idlInterfaceMeta("ShadowRoot", BRANDED_NODE));
   finalizeInterface(AttrCls, idlInterfaceMeta("Attr", { ...BRANDED_NODE, parent: NodeBase }));
-  installIdlHandlersOn(DetachedDocument.prototype);
+  // Handler accessors already carry BRAND_WRAPPED, so install after finalizeInterface.
   finalizeInterface(DetachedDocument, idlInterfaceMeta("Document", BRANDED_NODE));
-  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DetachedDocument.prototype);
   finalizeInterface(XMLDocument, idlInterfaceMeta("XMLDocument"));
   finalizeInterface(
     DOMImplementationCls,
@@ -861,6 +762,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
+    Observable,
+    Subscriber,
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
@@ -936,7 +839,15 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
     __ks_activateLabel: activateLabel,
-    applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
+    __ks_commitTextChange: (target: unknown) => {
+      if (target instanceof Element) fireChangeOnFocusLoss(target);
+    },
+    applyDeclarativeShadowRoots: () =>
+      applyDeclarativeShadowRoots(document, undefined, startupScan.shadowTemplates),
+    startupScan,
+    // Its accessors print as native through their shared source (window.ts), so
+    // markEngineFunctions skips it.
+    namedPropertiesObject: namedPropertiesObject(),
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);
@@ -990,6 +901,7 @@ export {
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
+export { xmlDocumentFromHandle } from "./parser.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,
@@ -997,5 +909,9 @@ export {
   sweepDetachedWrappers,
 } from "./detached-wrappers.js";
 export { setAnimationTaskScheduler } from "./animations.js";
-export { setInlineHandlerGate } from "./element/event-handlers.js";
-export { ACTIVATION_EVENT_TYPES, activationListenerNodeIds } from "./events/dispatch.js";
+export { resetInlineHandlerHydration, setInlineHandlerGate } from "./element/event-handlers.js";
+export {
+  ACTIVATION_EVENT_TYPES,
+  activationListenerNodeIds,
+  setEventListenerGate,
+} from "./events/dispatch.js";

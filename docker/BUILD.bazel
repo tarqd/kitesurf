@@ -1,19 +1,11 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary")
+load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
 load("//bazel:checks.bzl", "workspace_configs")
 load("//bazel:paths.bzl", "bin_relative")
-
-# scripts/workerd-config.test.mjs runs front.js on workerd.
-js_library(
-    name = "front_js",
-    srcs = ["front.js"],
-    visibility = ["//scripts:__pkg__"],
-)
 
 # The image's workerd config and the vars' defaults, for an image that keeps them in /opt/kitesurf.
 # The generator reads the bin copy of wrangler.jsonc, beside dist/ and the assets' public/.
 # workerd signals memory pressure for every new isolate, so V8 drops all Liftoff code process-wide
-# and recompiles the engine's wasm on each navigation: --no-flush-liftoff-code keeps it. --expose-gc
-# lets the engine collect the stubs that keep retired page isolates alive.
+# and recompiles the engine's wasm on each navigation: --no-flush-liftoff-code keeps it.
 js_run_binary(
     name = "workerd_config",
     srcs = [
@@ -32,7 +24,6 @@ js_run_binary(
         bin_relative("docker/env.sh"),
         "--root=/opt/kitesurf",
         "--v8-flag=--no-flush-liftoff-code",
-        "--v8-flag=--expose-gc",
         # Compiles the engine's wasm at start, not function by function in the first page, which
         # took 270 ms instead of 120 ms. It holds about 200 MiB more at idle and 70 MiB more once
         # pages have run. Pages' own wasm compiles eagerly too.
@@ -43,8 +34,8 @@ js_run_binary(
     tool = "//scripts:workerd_config",
 )
 
-# What docker/Dockerfile copies into the image's /opt/kitesurf, beside docker/front.js: the engine
-# bundle and assets, the workerd config and the vars' defaults.
+# What docker/Dockerfile copies into the image's /opt/kitesurf, beside docker/entrypoint.sh: the
+# engine bundle and assets, the workerd config and the vars' defaults.
 filegroup(
     name = "engine",
     srcs = [

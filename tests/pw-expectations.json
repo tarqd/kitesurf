@@ -36,8 +36,8 @@
     "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "elementhandle-click.spec.ts::should work for Shadow DOM v1": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-click.spec.ts::should work for TextNodes": {
     "expected": "SKIP",
@@ -124,12 +124,11 @@
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "elementhandle-select-text.spec.ts::should select input": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS"
   },
   "elementhandle-select-text.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-type.spec.ts::should work with number input": {
     "expected": "FAIL",
@@ -404,8 +403,8 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "locator-misc-2.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "locator-misc-2.spec.ts::should take screenshot": {
     "expected": "SKIP",
@@ -1812,8 +1811,8 @@
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-screenshot.spec.ts::page screenshot animations › should fire transitionend for finite transitions": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-screenshot.spec.ts::page screenshot animations › should not capture css animations in shadow DOM": {
     "expected": "FAIL",
@@ -1912,32 +1911,35 @@
     "reason": "Error: page.selectOption: Error: TypeError: not a constructor"
   },
   "page-set-content.spec.ts::content() should throw nice error during navigation": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
+    "expected": "PASS"
   },
   "page-set-content.spec.ts::should handle timeout properly": {
     "expected": "FAIL",
     "reason": "Error: expect(locator).toHaveText(expected) failed"
+  },
+  "page-set-content.spec.ts::should handle timeout properly 2": {
+    "expected": "PASS",
+    "allowFailureContaining": "page.setContent: Error: RuntimeLimitError: reached the maximum number of iteration loops on this execution",
+    "reason": "Boa's iteration limit races Playwright's 1 s timeout in document.close's infinite loop."
   },
   "page-set-content.spec.ts::should return empty content there is no iframe src": {
     "expected": "SKIP",
     "reason": "times out"
   },
   "page-set-content.spec.ts::should work @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with commit": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with domcontentloaded": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with HTML 4 doctype": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS"
   },
   "page-set-input-files.spec.ts::should detect mime type": {
     "expected": "FAIL",
@@ -2108,8 +2110,8 @@
     "reason": "Error: locator.isEditable: Error: Error: strict mode violation: locator('div') resolved to 2 elements:"
   },
   "retarget.spec.ts::should check the box outside shadow dom label": {
-    "expected": "FAIL",
-    "reason": "Error: page.check: Error: Error: Not a checkbox or radio button (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "retarget.spec.ts::should not retarget anchor into parent label": {
     "expected": "FAIL",
@@ -2136,8 +2138,7 @@
     "reason": "takes about 29s of its 30s timeout"
   },
   "selectors-css.spec.ts::should work with wrong-case id": {
-    "expected": "FAIL",
-    "reason": "Error: page.$eval: Failed to find element matching selector \"#hello\""
+    "expected": "PASS"
   },
   "selectors-frame.spec.ts::click should survive frame reattach": {
     "expected": "SKIP",
@@ -2212,12 +2213,12 @@
     "reason": "fails slowly (30s): Error: expect(locator).toHaveAttribute(expected) failed"
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and for": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and multiple controls": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByText should work": {
     "expected": "FAIL",

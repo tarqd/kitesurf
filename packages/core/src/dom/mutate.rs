@@ -149,6 +149,41 @@ fn attr_qname(name: &str) -> QualName {
     QualName::new(None, Namespace::from(""), LocalName::from(name))
 }
 
+/// Map a namespace URI to the atom the DOM uses. Kept in one place so element
+/// creation and namespaced attribute writes agree on HTML, SVG, MathML, XML,
+/// and XMLNS.
+fn namespace_atom(namespace_uri: &str) -> Namespace {
+    if namespace_uri.is_empty() {
+        ns!()
+    } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
+        ns!(html)
+    } else if namespace_uri == "http://www.w3.org/2000/svg" {
+        ns!(svg)
+    } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
+        ns!(mathml)
+    } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
+        ns!(xml)
+    } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
+        ns!(xmlns)
+    } else {
+        Namespace::from(namespace_uri)
+    }
+}
+
+/// Split a qualified name into its prefix and local name, keeping the
+/// namespace the caller supplied.
+fn qual_name_for(namespace_uri: &str, qualified_name: &str) -> QualName {
+    let (prefix, local) = match qualified_name.split_once(':') {
+        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
+        _ => (None, qualified_name),
+    };
+    QualName::new(
+        prefix,
+        namespace_atom(namespace_uri),
+        LocalName::from(local),
+    )
+}
+
 /// Match shim keys against stored qualified names (`prefix:local` or `local`).
 /// `crate::js::dom_fastpath::attr_lookup` uses the same prefix rule after HTML lowercasing.
 fn attr_matches_key(attr: &Attribute, key: &str) -> bool {
@@ -234,6 +269,36 @@ impl DomHandle {
         true
     }
 
+    /// Write an attribute with its real namespace. The shim calls this for
+    /// `setAttributeNS`, which otherwise reaches the tree as a literal qualified
+    /// name: `setAttributeNS(XML, "xml:lang", ...)` would be indistinguishable
+    /// from an HTML `xml:lang` attribute that `:lang()` must ignore.
+    #[wasm_bindgen(js_name = "setAttributeNS")]
+    pub fn set_attribute_ns(
+        &self,
+        node_id: u32,
+        namespace_uri: &str,
+        qualified_name: &str,
+        value: &str,
+    ) -> bool {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if doc.get_node(node_id).is_none() {
+            return false;
+        }
+        let qname = qual_name_for(namespace_uri, qualified_name);
+        let mut mutr = doc.mutate();
+        mutr.set_attribute(node_id, qname, value);
+        drop(mutr);
+        self.layout_dirty.set(true);
+        true
+    }
+
     #[wasm_bindgen(js_name = "removeAttribute")]
     pub fn remove_attribute(&self, node_id: u32, name: &str) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {
@@ -275,22 +340,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElementVerbatim")]
     pub fn create_element_verbatim(&self, local_name: &str, namespace_uri: &str) -> u32 {
-        let ns_atom: Namespace = if namespace_uri.is_empty() {
-            ns!()
-        } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
-            ns!(html)
-        } else if namespace_uri == "http://www.w3.org/2000/svg" {
-            ns!(svg)
-        } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
-            ns!(mathml)
-        } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
-            ns!(xml)
-        } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
-            ns!(xmlns)
-        } else {
-            Namespace::from(namespace_uri)
-        };
-        let qname = QualName::new(None, ns_atom, LocalName::from(local_name));
+        let qname = QualName::new(
+            None,
+            namespace_atom(namespace_uri),
+            LocalName::from(local_name),
+        );
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
@@ -319,27 +373,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElementNS")]
     pub fn create_element_ns(&self, namespace_uri: &str, qualified_name: &str) -> u32 {
-        let ns_atom: Namespace = if namespace_uri.is_empty() {
-            ns!()
-        } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
-            ns!(html)
-        } else if namespace_uri == "http://www.w3.org/2000/svg" {
-            ns!(svg)
-        } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
-            ns!(mathml)
-        } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
-            ns!(xml)
-        } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
-            ns!(xmlns)
-        } else {
-            Namespace::from(namespace_uri)
-        };
-
-        let (prefix, local) = match qualified_name.split_once(':') {
-            Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
-            _ => (None, qualified_name),
-        };
-        let qname = QualName::new(prefix, ns_atom, LocalName::from(local));
+        let qname = qual_name_for(namespace_uri, qualified_name);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
@@ -407,6 +441,60 @@ impl DomHandle {
         }
     }
 
+    /// Copies the subtree at `source_id` in `source` into this document, unattached, with every
+    /// element and attribute name's namespace and prefix. Returns the copies' element ids, the
+    /// root's first, or nothing when the node is missing or not an element.
+    #[wasm_bindgen(js_name = "importSubtree")]
+    pub fn import_subtree(&self, source: &DomHandle, source_id: u32) -> Vec<u32> {
+        let Some(source_root) = source.resolve_node_id(source_id) else {
+            return Vec::new();
+        };
+        let (Ok(from), Ok(mut to)) = (source.doc.try_borrow(), self.doc.try_borrow_mut()) else {
+            return Vec::new();
+        };
+        if !matches!(
+            from.get_node(source_root).map(|n| &n.data),
+            Some(NodeData::Element(_))
+        ) {
+            return Vec::new();
+        }
+        let mut mutr = to.mutate();
+        let mut elements = Vec::new();
+        // An explicit stack, so a deeply nested subtree cannot overflow the wasm stack.
+        let mut pending: Vec<(NodeId, Option<NodeId>)> = vec![(source_root, None)];
+        while let Some((from_id, parent)) = pending.pop() {
+            let Some(node) = from.get_node(from_id) else {
+                continue;
+            };
+            let id = match &node.data {
+                NodeData::Element(data) => {
+                    let name = QualName::new(
+                        data.prefix().cloned(),
+                        data.namespace().clone(),
+                        data.name.local.clone(),
+                    );
+                    let id = mutr.create_element(name, data.attrs().to_vec());
+                    elements.push(id);
+                    id
+                }
+                NodeData::Text(text) => mutr.create_text_node(&text.content),
+                NodeData::Comment { contents } => mutr.create_comment_node(contents),
+                _ => continue,
+            };
+            if let Some(parent) = parent {
+                mutr.append_children(parent, &[id]);
+            }
+            pending.extend(node.children().iter().rev().map(|child| (child, Some(id))));
+        }
+        drop(mutr);
+        drop(to);
+        drop(from);
+        elements
+            .into_iter()
+            .map(|id| self.external_node_id(id))
+            .collect()
+    }
+
     #[wasm_bindgen(js_name = "deepCloneNode")]
     pub fn deep_clone_node(&self, node_id: u32) -> u32 {
         let Some(source_id) = self.resolve_node_id(node_id) else {
@@ -437,7 +525,11 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(parent_id).is_none() || doc.get_node(child_id).is_none() {
+        if !doc
+            .get_node(parent_id)
+            .is_some_and(|n| n.can_have_children())
+            || doc.get_node(child_id).is_none()
+        {
             return false;
         }
         let mut mutr = doc.mutate();
@@ -462,7 +554,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(parent_id).is_none()
+        if !doc
+            .get_node(parent_id)
+            .is_some_and(|n| n.can_have_children())
             || doc.get_node(new_child_id).is_none()
             || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.get_node(id).is_none()))
         {
@@ -516,6 +610,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "dropNode")]
     pub fn drop_node(&self, node_id: u32) -> bool {
+        self.drop_node_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn drop_node_inner(&self, node_id: u32) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return false;
         };
@@ -565,6 +664,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setNodeText")]
     pub fn set_node_text(&self, node_id: u32, text: &str) -> bool {
+        self.set_node_text_inner(node_id, text)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn set_node_text_inner(&self, node_id: u32, text: &str) -> bool {
         let Some(nid) = self.resolve_node_id(node_id) else {
             return false;
         };

@@ -10,7 +10,6 @@ import {
   liveWindow,
   windowProxy as window,
   getCurrentUrl,
-  hitTestViaPaint,
   nodeFor,
   elementFor,
   isElementNode,
@@ -18,6 +17,7 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
+  makeChildrenCollection,
   activeElement,
   readyState,
   cookieString,
@@ -35,8 +35,9 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   opts,
+  customElementIsValue,
 } from "./state.js";
-import { scrollOffset } from "./layout/scroll.js";
+import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
   elemNs,
   xmlOwned,
@@ -119,12 +120,14 @@ import {
   type DocumentFragmentImpl,
   type HtmlCollectionCls,
   type NodeListCls,
+  rawElementFromPoint,
+  retargetToRoot,
+  elementsFromPointForRoot,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
-import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { applyLocalCookieWrite } from "./window.js";
 import { getOrMakeSyntheticScript } from "./current-script.js";
 import { animationsFor, getDocumentTimeline } from "./animations.js";
@@ -147,6 +150,14 @@ import { withCustomElementReactions } from "./custom-element-reactions.js";
 function ksState() {
   return getInternalState();
 }
+
+// https://github.com/whatwg/dom/pull/1079 name productions. An element local
+// name starts with an ASCII letter, or `:`, `_`, or a non-ASCII code point.
+// A namespace prefix is non-empty and rejects only NUL, ASCII whitespace,
+// "/", ">" and ":"; other control characters and "=" are allowed.
+const VALID_ELEMENT_LOCAL_NAME =
+  /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9\-.:_\u0080-\u{10FFFF}]*)$/u;
+const VALID_NAMESPACE_PREFIX = /^[^\0\t\n\f\r />:]+$/;
 
 function rootViewport(): { w: number; h: number } {
   try {
@@ -277,6 +288,38 @@ type ForeignDocumentMethod =
   | "querySelectorAll"
   | "getElementById"
   | "getElementsByTagName";
+const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
+const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
+
+// The public and system identifiers of a `<!doctype ...>` tail, in either the
+// `PUBLIC "p" "s"` or `SYSTEM "s"` form.
+function parseDoctypeIdentifiers(rest: string): { publicId: string; systemId: string } {
+  const keyword = DOCTYPE_KEYWORD_RE.exec(rest);
+  if (!keyword) return { publicId: "", systemId: "" };
+  let after = rest.slice(keyword[0].length);
+  const first = QUOTED_ID_RE.exec(after);
+  if (!first) return { publicId: "", systemId: "" };
+  const value = first[2] ?? first[3] ?? "";
+  after = after.slice(first[0].length);
+  if ((keyword[1] ?? "").toLowerCase() !== "public") return { publicId: "", systemId: value };
+  const second = QUOTED_ID_RE.exec(after);
+  return { publicId: value, systemId: second?.[2] ?? second?.[3] ?? "" };
+}
+
+// HTML §13.2.6.4.1: a non-`html` name is quirks mode, as is the HTML 4.01
+// Transitional public identifier when no system identifier follows it.
+function doctypeCompatMode(
+  name: string,
+  publicId: string,
+  systemId: string,
+): "CSS1Compat" | "BackCompat" {
+  if (name !== "html") return "BackCompat";
+  if (publicId === "" || systemId !== "") return "CSS1Compat";
+  return /^-\/\/w3c\/\/dtd html 4\.01 transitional\/\//i.test(publicId)
+    ? "BackCompat"
+    : "CSS1Compat";
+}
+
 // DOMPurify calls document.getElementsByTagName on a parsed document, which
 // must not answer from the live DOM. Such a receiver (a registered parsed
 // document) answers with its own method. It isn't a DocumentImpl, whatever the
@@ -410,6 +453,7 @@ function parseFontLoadRequest(
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
+  declare _writtenDoctype: { name: string; publicId: string; systemId: string } | null | undefined;
   declare _docChildNodes: NodeListCls<NodeBase> | undefined;
   declare _doctypeMarker: string | null;
   declare _implementation: DOMImplementationCls | undefined;
@@ -513,7 +557,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return documentCharacterSet();
   }
   get contentType() {
-    return "text/html";
+    return opts?.contentType || "text/html";
   }
   // A Document's ownerDocument is null. NodeBase's default would return
   // the live document itself.
@@ -549,13 +593,18 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     cookieWrites.push(raw);
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
-  get doctype(): DocumentTypeNode {
+  get doctype(): DocumentTypeNode | null {
+    const info = this._writtenDoctype !== undefined ? this._writtenDoctype : opts?.doctypeInfo;
+    // A null hint says the source has no doctype; undefined keeps the
+    // marker-based fallback for callers that do not pass the hint.
+    if (info === null && !this._doctypeMarker) return null;
     if (!this._doctype) {
+      const { name, publicId, systemId } = info ?? { name: "html", publicId: "", systemId: "" };
       const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
       Object.defineProperty(synth, "_info", {
         value: {
           nodeType: DOCTYPE_NODE,
-          nodeName: "html",
+          nodeName: name,
           localName: "",
           nodeValue: "",
         },
@@ -566,20 +615,21 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         enumerable: false,
       });
       Object.defineProperty(synth, "name", {
-        value: "html",
+        value: name,
         enumerable: false,
       });
       Object.defineProperty(synth, "publicId", {
-        value: "",
+        value: publicId,
         enumerable: false,
       });
       Object.defineProperty(synth, "systemId", {
-        value: "",
+        value: systemId,
         enumerable: false,
       });
       Object.defineProperty(this, "_doctype", {
         value: synth,
-        writable: false,
+        writable: true,
+        configurable: true,
         enumerable: false,
       });
       syntheticParent.set(synth, this);
@@ -609,7 +659,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           if (doctypeIdx < 0) doctypeIdx = wasmKids.length;
         }
         const doctype = self.doctype;
-        if (syntheticParent.get(doctype) !== self) return wasmKids;
+        if (!doctype || syntheticParent.get(doctype) !== self) return wasmKids;
         return [...wasmKids.slice(0, doctypeIdx), doctype, ...wasmKids.slice(doctypeIdx)];
       });
       Object.defineProperty(this, "_docChildNodes", {
@@ -634,11 +684,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("adoptNode: cannot adopt a ShadowRoot", "HierarchyRequestError");
     }
-    const parent = node.parentNode;
-    if (parent) {
-      try {
-        parent.removeChild(node);
-      } catch {}
+    if (node instanceof AttrCls && node._ownerElement) {
+      node._ownerElement.removeAttributeNode(node);
+    } else {
+      const parent = node.parentNode;
+      if (parent) {
+        try {
+          parent.removeChild(node);
+        } catch {}
+      }
     }
     adoptSubtree(this, node);
     return node;
@@ -764,32 +818,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
   get children(): Idl.HTMLCollection {
-    return makeHtmlCollection(() => {
-      const out: Element[] = [];
-      const kids = this.childNodes;
-      for (let i = 0; i < kids.length; i++) {
-        const n = kids[i];
-        if (isElementNode(n)) out.push(n);
-      }
-      return out;
-    });
+    return makeChildrenCollection(this._id);
   }
   get firstElementChild(): Idl.Element | null {
     const docEl = this.documentElement;
     if (docEl) return docEl;
-    const kids = this.childNodes;
-    for (let i = 0; i < kids.length; i++) {
-      const kid = kids[i];
-      if (isElementNode(kid)) return kid;
-    }
-    return null;
+    const cid = dom.firstElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get lastElementChild(): Idl.Element | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    const cid = dom.lastElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get childElementCount(): number {
-    return this.children.length;
+    return dom.childElementCount(this._id);
   }
   // document.forms is a live, tree-ordered collection with indexed and
   // named access by id or name.
@@ -993,7 +1035,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ----- Document mutation surface --------------------------------
   // Detached nodes remain in the wasm tree until navigation discards the isolate.
   createElement(localName: string, options?: string | Idl.ElementCreationOptions): Element;
-  createElement(tagName: string): Element {
+  createElement(tagName: string, options?: string | Idl.ElementCreationOptions): Element {
     const t = String(tagName);
     if (t.length === 0 || !isValidXmlName(t)) {
       throw new DOMException(
@@ -1001,25 +1043,53 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "InvalidCharacterError",
       );
     }
-    const asciiLower = t.replace(/[A-Z]/g, (c) => c.toLowerCase());
-    const id = dom.createElement(asciiLower);
-    if (asciiLower === "script") {
+    // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
+    // document keeps it, so createElement("I") and createElement("i") stay
+    // distinct there. Both create an element in the HTML namespace.
+    const isHtmlDocument = this.contentType === "text/html";
+    const localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+    // The HTML entry point lowercases its wasm tag; the verbatim one keeps
+    // the case an XML document needs for selectors and serialization.
+    const id = isHtmlDocument
+      ? dom.createElement(localName)
+      : dom.createElementVerbatim(localName, HTML_NS);
+    if (localName === "script") {
       markRuntimeCreatedScript(id);
       markForceAsyncScript(id);
     }
-    // createElement never splits on a colon: prefix is null. viaNS=false
-    // keeps the localName getter from slicing the qname.
-    elemNs.set(id, {
-      qname: asciiLower,
-      ns: HTML_NS,
-      viaNS: false,
-    });
+    // HTML elements with pure-ASCII names match wasm's lowercase localName and
+    // uppercase nodeName, so elemNs is only needed for XML documents or non-ASCII
+    // names (where Rust's to_lowercase differs from ASCII lowercasing).
+    let nonAscii = false;
+    if (isHtmlDocument) {
+      for (let i = 0; i < localName.length; i++) {
+        if (localName.charCodeAt(i) > 0x7f) {
+          nonAscii = true;
+          break;
+        }
+      }
+    }
+    if (!isHtmlDocument || nonAscii) {
+      // createElement never splits on a colon: prefix is null. viaNS=false
+      // keeps the localName getter from slicing the qname.
+      elemNs.set(id, {
+        qname: localName,
+        ns: HTML_NS,
+        viaNS: false,
+      });
+    }
+    // The fast path answers from the wasm node name, not this qname; keep it
+    // away from an XML element whose case it cannot reproduce.
+    if (!isHtmlDocument) fastpathMarkSpecial(id);
     const node = mintedNode(id, ELEMENT_NODE);
+    if (typeof options === "object" && options !== null && typeof options.is === "string") {
+      customElementIsValue.set(node, options.is);
+    }
     // A defined custom element is constructed synchronously, so its
     // constructor has run when createElement returns. github's behaviors.js
     // reads `createElement("turbo-frame").delegate`, set in the constructor.
     // No connectedCallback: the element is detached.
-    upgradeIfCustomElement(node, asciiLower);
+    upgradeIfCustomElement(node, localName);
     return node;
   }
 
@@ -1031,32 +1101,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createElementNS(namespaceURI: string | null, qualifiedName: string): Element {
     const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
     const qn = String(qualifiedName === undefined ? "undefined" : qualifiedName);
-    // Split on the first colon; later colons stay in the local part. The
-    // local part must start with a NameStartChar, and all non-ASCII counts,
-    // as in browsers. A prefix must be non-empty but may start with a digit.
+    // Split on the first colon; later colons stay in the local part.
+    // https://github.com/whatwg/dom/pull/1079 checks the local name and prefix
+    // separately, and only NUL, ASCII whitespace, "/" and ">" are rejected.
     const colon = qn.indexOf(":");
     const prefix = colon >= 0 ? qn.slice(0, colon) : null;
     const local = colon >= 0 ? qn.slice(colon + 1) : qn;
-    function isNameStartChar(ch: string) {
-      const c = ch.charCodeAt(0);
-      if (c >= 0x80) return true;
-      return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x3a;
-    }
-    function hasBlockedChar(s: string) {
-      for (let i = 0; i < s.length; i++) {
-        const c = s.charCodeAt(i);
-        // Control chars, space and `>` fail anywhere. `<` fails only as the
-        // first local char (the NameStartChar check), so "f<oo" is valid.
-        if (c <= 0x20 || c === 0x3e) return true;
-      }
-      return false;
-    }
     if (
-      qn.length === 0 ||
-      local.length === 0 ||
-      prefix === "" ||
-      hasBlockedChar(qn) ||
-      !isNameStartChar(local[0])
+      !VALID_ELEMENT_LOCAL_NAME.test(local) ||
+      (prefix !== null && !VALID_NAMESPACE_PREFIX.test(prefix))
     ) {
       throw new DOMException(
         "createElementNS: '" + qn + "' is not a valid qualified name",
@@ -1092,12 +1145,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // Stylo's namespace selectors (`|div`, `*|div`) need the real namespace,
     // including "no namespace".
     const nsForWasm = ns == null ? "" : String(ns);
+    const nameForWasm = prefix === null ? localForWasm : prefix + ":" + localForWasm;
     if (ns === SVG_NS && local === "text") {
       try {
         ksInternals.demandFontOutlines?.();
       } catch {}
     }
-    const id = dom.createElementNS(nsForWasm, localForWasm);
+    const id = dom.createElementNS(nsForWasm, nameForWasm);
     // Keyed by node id so the namespace survives a new wrapper.
     elemNs.set(id, {
       qname: qn,
@@ -1133,6 +1187,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     attr._prefix = null;
     attr._localName = finalName;
     attr._ownerElement = null;
+    stampOwnerDocument(attr, this);
     return attr;
   }
   createComment(data: string): CommentNode {
@@ -1164,17 +1219,29 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The stamps above make the text node a processing instruction.
     return t as TextNode & Idl.ProcessingInstruction;
   }
-  // A Text node stamped with nodeType 4. Limitation: the spec throws for
-  // HTML documents, but this does not.
+  // A CDATA section is only creatable in a non-HTML document (e.g. XHTML/XML).
+  // https://dom.spec.whatwg.org/#dom-document-createcdatasection
   createCDATASection(data: string): Idl.CDATASection {
-    const t = this.createTextNode(String(data ?? ""));
-    Object.defineProperty(t, "nodeType", { value: 4, enumerable: false, configurable: true });
+    if (this.contentType === "text/html") {
+      throw new DOMException(
+        "createCDATASection: CDATA sections are not supported in HTML documents",
+        "NotSupportedError",
+      );
+    }
+    const str = String(data);
+    if (str.includes("]]>")) {
+      throw new DOMException(
+        "createCDATASection: data must not contain ']]>'",
+        "InvalidCharacterError",
+      );
+    }
+    const t = this.createTextNode(str);
+    Object.defineProperty(t, "nodeType", { value: 4, enumerable: false });
     Object.defineProperty(t, "nodeName", {
       value: "#cdata-section",
       enumerable: false,
-      configurable: true,
     });
-    return t;
+    return t as Idl.CDATASection;
   }
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
   // DocumentFragment. Limitation: a "div" selector can match the fragment.
@@ -1226,6 +1293,23 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const host = body || this.documentElement;
     return host ? { host, before: null } : null;
   }
+  // document.write() after document.open() may begin with the document's doctype. The
+  // first non-empty write decides the compat mode; a write without a doctype is quirks.
+  _applyWrittenDoctype(markup: string): void {
+    const trimmed = markup.replace(/^(?:\s|<!--[\s\S]*?-->)+/, "");
+    if (trimmed.length === 0) return;
+    this._awaitingDoctype = false;
+    const match = /^<!doctype(?:\s+([^\s>]+)|([^\s>]+))?([^>]*)>/i.exec(trimmed);
+    if (!match) {
+      this._writtenCompatMode = "BackCompat";
+      return;
+    }
+    const name = (match[1] ?? match[2] ?? "").toLowerCase();
+    const { publicId, systemId } = parseDoctypeIdentifiers(match[3] ?? "");
+    this._writtenDoctype = { name, publicId, systemId };
+    this._writtenCompatMode = doctypeCompatMode(name, publicId, systemId);
+    this._doctype = undefined;
+  }
   // Limitation: write() runs after parse rather than feeding a live HTML parser
   // stream, so it parses complete fragments and inserts them at the script's
   // parent (or body). It must not throw: a throw stops the rest of the
@@ -1234,6 +1318,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     try {
       const markup = args.join("");
       if (!markup) return;
+      if (this._awaitingDoctype) this._applyWrittenDoctype(markup);
       const target = this._resolveWriteInsertionPoint();
       if (!target) return;
       withCustomElementReactions(() => {
@@ -1247,8 +1332,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           const id = scripts[i]?._id;
           if (typeof id === "number") markWrittenScript(id);
         }
+        const inserted: NodeBase[] = [];
         while (tmp.firstChild) {
-          target.host.insertBefore(tmp.firstChild, target.before);
+          const child = tmp.firstChild;
+          inserted.push(child);
+          target.host.insertBefore(child, target.before);
+        }
+        // HTML document.write() parses with declarative shadow roots enabled.
+        // Run after insertion so a top-level `<template shadowrootmode>` attaches
+        // to `target.host` rather than the throwaway `tmp` wrapper.
+        let hasTopLevelDsd = false;
+        for (const child of inserted) {
+          if (child.nodeType !== ELEMENT_NODE) continue;
+          const el = child as Element;
+          if (el.localName === "template" && el.hasAttribute("shadowrootmode")) {
+            hasTopLevelDsd = true;
+          } else {
+            applyDeclarativeShadowRoots(el);
+          }
+        }
+        if (hasTopLevelDsd && target.host.nodeType === ELEMENT_NODE) {
+          applyDeclarativeShadowRoots(target.host as Element);
         }
       });
     } catch {}
@@ -1258,16 +1362,37 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
   open() {
     this._reopened = true;
+    this._awaitingDoctype = true;
+    this._writtenDoctype = null;
+    this._writtenCompatMode = "CSS1Compat";
+    if (this._doctype) syntheticParent.delete(this._doctype);
+    this._doctype = undefined;
+    if (this._doctypeMarker) {
+      const marker = this._doctypeMarker;
+      try {
+        for (const cid of dom.childIds(this._id)) {
+          const n = nodeFor(cid);
+          if (n && n.nodeType === COMMENT_NODE && n.nodeValue === marker) {
+            dom.removeNode(cid);
+            break;
+          }
+        }
+      } catch {}
+    }
+    this._doctypeMarker = null;
     this._writeAnchors.clear();
     return this;
   }
   close() {
     if (!this._reopened) return;
     this._reopened = false;
+    this._awaitingDoctype = false;
     getInternalState().documentReopened = true;
   }
   // Armed by open(), consumed by close().
   _reopened = false;
+  _awaitingDoctype = false;
+  _writtenCompatMode: "CSS1Compat" | "BackCompat" | undefined = undefined;
   // Tracks the fixed `nextSibling` anchor for each active `<script>` calling
   // `document.write()` so sequential writes stay in document order.
   _writeAnchors = new Map<number, NodeBase | null>();
@@ -1448,9 +1573,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   get currentScript() {
-    const src = ksState().currentScriptSrc;
-    if (typeof src !== "string") return null;
     const st = ksState();
+    const src = st.currentScriptSrc;
+    if (typeof src !== "string") return null;
+    if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
+      const exact = elementFor(st.currentScriptNodeId);
+      if (exact) return exact;
+    }
     const bodyKey = st.currentScriptBodyKey;
     if (
       src === "" &&
@@ -1493,43 +1622,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   elementFromPoint(x: number, y: number): Element | null {
-    const px = Number(x) || 0;
-    const py = Number(y) || 0;
-    if (hitTestViaPaint) {
-      try {
-        const id = hitTestViaPaint(px, py);
-        if (id >= 0) return elementFor(id);
-      } catch {}
-    }
-    const scroll = scrollOffset();
-    const dx = px + scroll.x;
-    const dy = py + scroll.y;
-    if (layoutMode() === "off") {
-      const id = cheapHit(dx, dy);
-      if (id < 0) return null;
-      return elementFor(id);
-    }
-    // A wasm panic unwinds and the DOM survives, so fall back to the cheap walker.
-    // Returning null would route the click to body and the input would
-    // never focus.
-    try {
-      const id = dom.elementFromPoint(dx, dy);
-      if (id >= 0) return elementFor(id);
-      // A clean miss: the cheap walker would just guess body.
-      return null;
-    } catch {
-      // wasm panic.
-    }
-    try {
-      const id = cheapHit(dx, dy);
-      if (id >= 0) return elementFor(id);
-    } catch {}
-    return null;
+    const raw = rawElementFromPoint(x, y);
+    return raw ? retargetToRoot(raw, this) : null;
   }
   elementsFromPoint(x: number, y: number): Element[] {
-    // The current hit test returns only the topmost match.
-    const top = this.elementFromPoint(x, y);
-    return top ? [top] : [];
+    return elementsFromPointForRoot(x, y, this);
   }
 }
 
@@ -1666,17 +1763,14 @@ class DOMImplementationCls implements Idl.DOMImplementation {
     return doc;
   }
   createDocumentType(qname: string, publicId: string, systemId: string): DocumentTypeNode {
-    // The spec validates qname as a QName, but browsers only reject a
-    // space, ">" or a C0 control character.
+    // https://github.com/whatwg/dom/pull/1079: only NUL, ASCII whitespace and
+    // ">" are invalid in a doctype name, and "" is valid.
     const name = String(qname ?? "");
-    for (let i = 0; i < name.length; i++) {
-      const c = name.charCodeAt(i);
-      if (c <= 0x1f || c === 0x20 || c === 0x3e) {
-        throw new DOMException(
-          "createDocumentType: '" + name + "' is not a valid qualified name",
-          "InvalidCharacterError",
-        );
-      }
+    if (/[\0\t\n\f\r >]/.test(name)) {
+      throw new DOMException(
+        "createDocumentType: '" + name + "' is not a valid qualified name",
+        "InvalidCharacterError",
+      );
     }
     const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
     Object.defineProperty(synth, "_info", {
@@ -2275,11 +2369,15 @@ class DetachedDocument implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("adoptNode: cannot adopt a ShadowRoot", "HierarchyRequestError");
     }
-    const parent = node.parentNode;
-    if (parent) {
-      try {
-        parent.removeChild(node);
-      } catch {}
+    if (node instanceof AttrCls && node._ownerElement) {
+      node._ownerElement.removeAttributeNode(node);
+    } else {
+      const parent = node.parentNode;
+      if (parent) {
+        try {
+          parent.removeChild(node);
+        } catch {}
+      }
     }
     adoptSubtree(this, node);
     return node;
@@ -2314,6 +2412,24 @@ class DetachedDocument implements Idl.Document {
   }
   cloneNode(deep?: boolean): DetachedDocument {
     const c = new DetachedDocument();
+    // cloneNode copies the node's interfaces, so an XMLDocument clone is an
+    // XMLDocument and its element factories keep the source's namespace.
+    if (XMLDocument.prototype.isPrototypeOf(this)) {
+      Object.setPrototypeOf(c, XMLDocument.prototype);
+    }
+    if (this._isHtml) {
+      Object.defineProperty(c, "_isHtml", {
+        value: true,
+        enumerable: false,
+      });
+    }
+    if (this._createElementNs !== undefined) {
+      Object.defineProperty(c, "_createElementNs", {
+        value: this._createElementNs,
+        writable: false,
+        enumerable: false,
+      });
+    }
     if (this._contentType) {
       Object.defineProperty(c, "_contentType", {
         value: this._contentType,
@@ -2487,7 +2603,22 @@ class DetachedDocument implements Idl.Document {
   }
   // Limitation: a CDATA section is a Text node stamped with nodeType 4.
   createCDATASection(data: string): Idl.CDATASection {
-    const t = createTextNodeInternal(String(data ?? ""));
+    // https://dom.spec.whatwg.org/#dom-document-createcdatasection
+    if (this._isHtml) {
+      throw new DOMException(
+        "Failed to execute 'createCDATASection' on 'Document': This operation is not supported for HTML documents.",
+        "NotSupportedError",
+      );
+    }
+    // WebIDL DOMString conversion preserves "null" and "undefined".
+    const str = String(data);
+    if (str.includes("]]>")) {
+      throw new DOMException(
+        "createCDATASection: data must not contain ']]>'",
+        "InvalidCharacterError",
+      );
+    }
+    const t = createTextNodeInternal(str);
     Object.defineProperty(t, "nodeType", { value: 4, enumerable: false });
     Object.defineProperty(t, "nodeName", {
       value: "#cdata-section",
@@ -2791,6 +2922,13 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   SharedDocumentTypeGaps &
   ThisType<DocumentImpl | DetachedDocument> = {
   get compatMode() {
+    // Only the live document knows the parser's mode; created documents are
+    // always no-quirks.
+    if (this === liveDocument()) {
+      const live = this as DocumentImpl;
+      if (live._writtenCompatMode !== undefined) return live._writtenCompatMode;
+      if (opts?.compatMode === "BackCompat") return "BackCompat";
+    }
     return "CSS1Compat";
   },
   // The response's Last-Modified header isn't kept, so this is the current
@@ -3049,7 +3187,7 @@ class XMLDocument extends DetachedDocument implements Idl.XMLDocument {
 }
 
 Object.defineProperty(DetachedDocument.prototype, "importNode", {
-  value: function importNode(node: unknown, deep?: unknown) {
+  value: function importNode(this: DetachedDocument, node: unknown, deep?: unknown) {
     if (node === null || typeof node !== "object") {
       throw new TypeError("importNode: node must be a Node");
     }
@@ -3060,7 +3198,9 @@ Object.defineProperty(DetachedDocument.prototype, "importNode", {
       throw new DOMException("importNode: cannot import a ShadowRoot", "NotSupportedError");
     }
     if ("cloneNode" in node && typeof node.cloneNode === "function") {
-      return node.cloneNode(Boolean(deep));
+      const clone: unknown = node.cloneNode(Boolean(deep));
+      if (node instanceof AttrCls && clone instanceof AttrCls) stampOwnerDocument(clone, this);
+      return clone;
     }
     throw new TypeError("importNode: node must be a Node");
   },

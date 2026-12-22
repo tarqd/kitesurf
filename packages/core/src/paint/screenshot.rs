@@ -202,22 +202,7 @@ pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<
 }
 
 pub(crate) fn encode_png(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::Paeth);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("png header: {}", e))?;
-        writer
-            .write_image_data(buffer)
-            .map_err(|e| format!("png write: {}", e))?;
-        writer.finish().map_err(|e| format!("png finish: {}", e))?;
-    }
-    Ok(out)
+    crate::paint::png_fast::encode_png_rgba(buffer, width, height)
 }
 
 pub(crate) fn encode_jpeg(
@@ -240,7 +225,6 @@ pub(crate) fn encode_jpeg_retained(
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     if opaque {
-        scratch.clear();
         return encode_jpeg_rgba(buffer, width, height, quality);
     }
     let encoded = {
@@ -251,29 +235,32 @@ pub(crate) fn encode_jpeg_retained(
     encoded
 }
 
-fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32) {
+fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     if quality < JPEG_444_QUALITY_THRESHOLD {
         (
             jpeg_encoder::SamplingFactor::F_2_2,
             JPEG_420_MCU_EDGE_PIXELS,
+            8,
         )
     } else {
         (
             jpeg_encoder::SamplingFactor::F_1_1,
             JPEG_444_MCU_EDGE_PIXELS,
+            4,
         )
     }
 }
 
-fn encode_jpeg_rgba(
+pub(crate) fn encode_jpeg_rgba(
     buffer: &[u8],
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
-    let (sampling, mcu) = jpeg_sampling(quality);
-    let mut out = Vec::new();
+    let (sampling, mcu, cap_divisor) = jpeg_sampling(quality);
+    let init_cap = ((width as usize * height as usize) / cap_divisor).max(8192);
+    let mut out = Vec::with_capacity(init_cap);
     let mut encoder = Encoder::new(&mut out, quality);
     encoder.set_sampling_factor(sampling);
     encoder.set_restart_interval(width.div_ceil(mcu) as u16);
@@ -494,6 +481,33 @@ fn row_hashes(buffer: &[u8], width: u32, quality: u8) -> Vec<u64> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline]
+fn find_byte_ff(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let ff = u8x16_splat(0xFF);
+        let (chunks, _) = bytes.as_chunks::<16>();
+        for chunk in chunks {
+            let v = crate::paint::png_fast::load_v128(chunk);
+            let mask = u8x16_bitmask(u8x16_eq(v, ff));
+            if mask != 0 {
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < bytes.len() {
+        if bytes[i] == 0xFF {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn split_jpeg_rows(bytes: &[u8]) -> Result<(usize, Vec<Range<usize>>), String> {
     let err = || "jpeg row split: malformed stream".to_string();
     let mut pos = 2;
@@ -511,10 +525,7 @@ pub(crate) fn split_jpeg_rows(bytes: &[u8]) -> Result<(usize, Vec<Range<usize>>)
     let mut rows = Vec::new();
     let mut start = header_end;
     let mut i = header_end;
-    while let Some(off) = bytes
-        .get(i..)
-        .and_then(|s| s.iter().position(|&b| b == 0xFF))
-    {
+    while let Some(off) = bytes.get(i..).and_then(find_byte_ff) {
         i += off;
         let next = *bytes.get(i + 1).ok_or_else(err)?;
         if (0xD0..=0xD7).contains(&next) || next == 0xD9 {
@@ -641,20 +652,21 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
 }
 
 #[inline(always)]
-fn rgba_block_all_opaque(block: &[u8]) -> bool {
+fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::*;
 
-        for pixels in block.as_chunks::<16>().0 {
-            // SAFETY: each SIMD load reads one complete 16-byte RGBA group.
-            let rgba = unsafe { v128_load(pixels.as_ptr() as *const v128) };
-            let alpha = u32x4_shr(rgba, 24);
-            if !u32x4_all_true(u32x4_eq(alpha, u32x4_splat(255))) {
-                return false;
-            }
+        // One bitmask test covers all 64 bytes: the four per-chunk `all_true` tests each
+        // needed their own compare and early branch, and ANDed comparison masks keep bit 7
+        // set in every lane, so a single `u8x16_bitmask` decides the block.
+        let alpha = u32x4_splat(255);
+        let mut masks = i32x4_splat(-1);
+        for chunk in block.as_chunks::<16>().0 {
+            let rgba = crate::paint::png_fast::load_v128(chunk);
+            masks = v128_and(masks, u32x4_eq(u32x4_shr(rgba, 24), alpha));
         }
-        true
+        u8x16_bitmask(masks) == 0xFFFF
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
